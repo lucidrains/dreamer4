@@ -9,7 +9,8 @@
 #     "pillow",
 #     "wandb",
 #     "gymnasium[mujoco]",
-#     "env-ssl-wrapper>=0.0.2"
+#     "env-ssl-wrapper>=0.0.2",
+#     "x-mlps-pytorch>=0.7.0"
 # ]
 # [tool.uv.sources]
 # dreamer4 = { path = "." }
@@ -46,6 +47,7 @@ from torch_einops_utils import pad_at_dim
 from torch_einops_utils.shape import shape, is_shape
 
 from accelerate import Accelerator
+from x_mlps_pytorch import VisionSimba
 
 from dreamer4.dreamer4 import (
     DynamicsWorldModel,
@@ -87,7 +89,7 @@ def make_env(seed, use_image_input = False, vectorized = False, num_envs = 8, us
 
     return env
 
-# conv encoder
+# vision encoder (V-Simba + generalized Impoola from x-mlps-pytorch)
 
 class SmallConvEncoder(nn.Module):
     has_time_cache = True
@@ -96,24 +98,29 @@ class SmallConvEncoder(nn.Module):
         self,
         num_latent_tokens = 4,
         dim_latent = 32,
-        frame_diff_scale = 5.
+        frame_diff_scale = 5.,
+        image_size = 64,
+        dim = 32,
+        depth = 2,
+        dim_proj = 8,
+        coord_conv = False,
+        pool_weight = None
     ):
         super().__init__()
         self.num_latent_tokens = num_latent_tokens
         self.dim_latent = dim_latent
         self.frame_diff_scale = frame_diff_scale
 
-        self.net = nn.Sequential(
-            nn.Conv2d(6, 16, 4, stride = 2, padding = 1, bias = False),
-            nn.GroupNorm(4, 16),
-            nn.SiLU(),
-            nn.Conv2d(16, 32, 4, stride = 2, padding = 1, bias = False),
-            nn.GroupNorm(4, 32),
-            nn.SiLU(),
-            nn.Conv2d(32, 64, 4, stride = 2, padding = 1, bias = False),
-            nn.GroupNorm(8, 64),
-            nn.SiLU(),
-            nn.Conv2d(64, num_latent_tokens * dim_latent, 8, stride = 1, padding = 0, bias = False)
+        self.net = VisionSimba(
+            dim = dim,
+            channels = 6,
+            dim_out = num_latent_tokens * dim_latent,
+            depth = depth,
+            dim_proj = dim_proj,
+            image_size = image_size,
+            downsample_factor = 8,
+            coord_conv = coord_conv,
+            pool_weight = pool_weight
         )
 
         self.norm = nn.RMSNorm(dim_latent)
@@ -135,12 +142,9 @@ class SmallConvEncoder(nn.Module):
         # temporal frame difference
 
         if is_video:
-            b, t = shape(x, '[b] c [t] h w')
-
             first_prev = default(time_cache, x[:, :, :1])
             prev = torch.cat((first_prev, x[:, :, :-1]), dim = 2)
             diff = (x - prev) * self.frame_diff_scale
-
             next_cache = x[:, :, -1:].detach()
         else:
             diff = torch.zeros_like(centered)
@@ -149,14 +153,11 @@ class SmallConvEncoder(nn.Module):
         x_in = torch.cat((centered, diff), dim = 1)
 
         if is_video:
-            x_in = rearrange(x_in, 'b c t h w -> (b t) c h w')
+            x_in = rearrange(x_in, 'b c t h w -> b t c h w')
 
         out = self.net(x_in)
-        out = rearrange(out, 'b (n d) 1 1 -> b n d', n = self.num_latent_tokens, d = self.dim_latent)
+        out = rearrange(out, '... (n d) -> ... n d', n = self.num_latent_tokens, d = self.dim_latent)
         out = self.norm(out).tanh()
-
-        if is_video:
-            out = rearrange(out, '(b t) n d -> b t n d', b = b, t = t)
 
         if not return_time_cache:
             return out
