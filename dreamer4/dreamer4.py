@@ -8619,6 +8619,12 @@ class DynamicsWorldModel(Module):
         else:
             shortcut_flow_losses = zeros_like(flow_losses)
 
+        # eq (7) - the flow loss only applies at the smallest step size d_min, larger step sizes are trained by the shortcut (bootstrap) loss alone
+
+        if should_compute_shortcut:
+            is_min_step_size, _ = align_dims_left(((step_sizes_log2 == 0).float(), flow_losses))
+            flow_losses = flow_losses * is_min_step_size
+
         # loss weighting with their ramp function
 
         if exists(self.loss_weight_fn):
