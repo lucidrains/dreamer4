@@ -737,6 +737,31 @@ def test_bc_trainer(
 
     trainer()
 
+def test_latent_ar_action_conditioned_without_actions():
+    # an action conditioned world model can still be trained on video alone, the latent AR conditions on zeros
+
+    from dreamer4.dreamer4 import DynamicsWorldModel
+
+    world_model = DynamicsWorldModel(
+        dim = 32,
+        dim_latent = 16,
+        num_latent_tokens = 1,
+        num_spatial_tokens = 4,
+        depth = 2,
+        max_steps = 16,
+        num_discrete_actions = 4,
+        latent_ar = True,
+        latent_ar_action_conditioned = True,
+        latent_ar_layer = 0,
+        latent_ar_loss_weight = 1.,
+    )
+
+    latents = torch.randn(2, 5, 1, 16).tanh()
+    loss = world_model(latents = latents)
+
+    assert loss.numel() == 1
+    assert torch.isfinite(loss)
+
 def test_dream_trainer():
     from dreamer4.dreamer4 import DynamicsWorldModel
 

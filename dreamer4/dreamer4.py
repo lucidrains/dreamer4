@@ -8951,7 +8951,7 @@ class DynamicsWorldModel(Module):
 
             if self.latent_ar_action_conditioned:
                 if not exists(latent_ar_action_embed):
-                    latent_ar_action_embed = zeros((*latents.shape[:2], self.action_embedder.dim), device = self.device, dtype = torch.float32)
+                    latent_ar_action_embed = zeros((*latents.shape[:2], self.dim), device = self.device, dtype = torch.float32)
 
                 cond_action = repeat(latent_ar_action_embed, 'b t d -> b t n d', n = space_source_hiddens.shape[2])
 
