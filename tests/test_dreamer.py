@@ -3250,3 +3250,157 @@ def test_transformer_sequential_parallel_cache(use_pope, step):
         out_t, cache = transformer(x[:, i:(i + step)], time_cache = cache, return_time_cache = True)
         seq_outs.append(out_t)
     assert torch.allclose(transformer(x), torch.cat(seq_outs, dim = 1), atol = 1e-5)
+
+@param('pred_orig_latent', (True, False))
+def test_hallucination_signals_e2e(pred_orig_latent):
+    from dreamer4 import (
+        VideoTokenizer,
+        StateTokenizer,
+        DynamicsWorldModel,
+        HallucinationSignals,
+        HallucinationEstimator,
+        register_hallucination_signal
+    )
+    from dreamer4.hallucination import latent_rms
+
+    torch.manual_seed(0)
+
+    tokenizer = VideoTokenizer(dim = 16, dim_latent = 8, patch_size = 8, image_size = 16, num_latent_tokens = 2, encoder_depth = 1, decoder_depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8, lpips_loss_weight = 0.)
+    model_kwargs = dict(dim = 16, dim_latent = 8, max_steps = 8, num_latent_tokens = 2, num_spatial_tokens = 2, num_register_tokens = 1, num_discrete_actions = 4, depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8)
+    model = DynamicsWorldModel(**model_kwargs, video_tokenizer = tokenizer, pred_orig_latent = pred_orig_latent)
+
+    assert not [k for k in model.state_dict() if 'hallucination' in k or 'motion' in k]
+
+    video = torch.rand(2, 3, 2, 16, 16)
+    actions = torch.randint(0, 4, (2, 3, 1))
+
+    pred_latents, signals = model.compute_hallucination_signals(
+        prompt = video,
+        discrete_actions = actions,
+        horizon = 2,
+        num_steps = 4,
+        num_seeds = 3,
+        signal_weights = (0.5, 1.0, 2.0),
+        update_running_motion = True,
+        return_pred_latents = True
+    )
+
+    assert isinstance(signals, HallucinationSignals) and pred_latents.shape == (2, 2, 1, 2, 8)
+    assert all(v.shape == (2, 2) and torch.isfinite(v).all() and (v >= 0.).all() for v in signals.tensors())
+
+    expected = 0.5 * signals.tokenizer_residual_norm + 1.0 * signals.flow_instability_norm + 2.0 * signals.inter_seed_variance_norm
+    assert torch.allclose(signals.score, expected, atol = 1e-5)
+    assert model.hallucination.has_running_motion
+    assert model.hallucination.sync_motion_from_videos(model, torch.rand(2, 3, 3, 16, 16)).item() > 0.
+
+    # action-shuffle diagnostic
+
+    latents = torch.randn(4, 4, 2, 8).tanh()
+    same_ratio = model.action_shuffle_ratio(latents = latents, discrete_actions = torch.zeros(4, 4, 1, dtype = torch.long))
+    varied_ratio = model.action_shuffle_ratio(latents = latents, discrete_actions = torch.randint(0, 4, (4, 4, 1)))
+    assert torch.allclose(same_ratio, torch.tensor(1.), atol = 1e-5) and varied_ratio.item() > 0.
+
+    # state tokenizer disagreement & researcher-extensible custom signals (decorator + plain callable)
+
+    state_tokenizer = StateTokenizer(dim_state = 6, dim = 16, dim_latent = 8, num_latent_tokens = 2, depth = 1, attn_every = 1, attn_heads = 2, attn_dim_head = 8)
+    state_model = DynamicsWorldModel(**model_kwargs, state_tokenizer = state_tokenizer)
+    state = torch.randn(2, 3, 6)
+    state_mse = state_model(state = state, return_latent_disagreement = True)
+    state_rms = state_model(state = state, return_latent_disagreement = True, return_latent_disagreement_rms = True)
+    assert state_mse.shape == (2, 3) and torch.allclose(state_rms, state_mse.sqrt(), atol = 1e-6)
+
+    @register_hallucination_signal('substep_spread', needs_substeps = True)
+    def substep_spread(model, trace):
+        return latent_rms(trace.step_preds[-1] - trace.step_preds[0])
+
+    custom_estimator = HallucinationEstimator(signals = ('substep_spread',)).register_signal(
+        'latent_norm', lambda model, trace: latent_rms(trace.denoised_latent)
+    )
+    custom_model = DynamicsWorldModel(**model_kwargs, video_tokenizer = tokenizer, hallucination = custom_estimator)
+    custom_signals = custom_model.compute_hallucination_signals(prompt = video, discrete_actions = actions, horizon = 2, num_steps = 4, num_seeds = 2, signal_weights = dict(substep_spread = 0.5, latent_norm = 1.), compute_all = False)
+    assert custom_signals.tokenizer_residual is None
+    assert custom_signals.substep_spread.shape == (2, 2) and custom_signals.latent_norm.shape == (2, 2)
+    assert torch.allclose(custom_signals.score, 0.5 * custom_signals.substep_spread_norm + custom_signals.latent_norm_norm, atol = 1e-5)
+
+def test_curiosity_imagination_rl_and_replay_e2e(tmp_path):
+    from dreamer4 import VideoTokenizer, DynamicsWorldModel
+    from dreamer4.dreamer4 import Experience, combine_experiences
+
+    torch.manual_seed(0)
+
+    tokenizer = VideoTokenizer(dim = 16, dim_latent = 8, patch_size = 8, image_size = 16, num_latent_tokens = 2, encoder_depth = 1, decoder_depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8, lpips_loss_weight = 0.)
+    model = DynamicsWorldModel(dim = 16, dim_latent = 8, max_steps = 8, num_latent_tokens = 2, num_spatial_tokens = 2, num_register_tokens = 1, video_tokenizer = tokenizer, num_discrete_actions = 4, predict_terminals = False, depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8)
+
+    prompt_latents = torch.randn(2, 2, 1, 2, 8).tanh()
+    prompt_actions = torch.randint(0, 4, (2, 2, 1))
+
+    dreams = model.generate(
+        time_steps = 6,
+        num_steps = 4,
+        batch_size = 2,
+        prompt_latents = prompt_latents,
+        prompt_discrete_actions = prompt_actions,
+        return_decoded_video = False,
+        return_for_policy_optimization = True,
+        return_hallucination_signals = True,
+        num_denoising_seeds = 2,
+        curiosity_reward_weights = (0.5, 0.5, 0.5),
+        curiosity_replaces_reward = True
+    )
+
+    assert isinstance(dreams, Experience) and exists(dreams.hallucination_signals)
+    assert torch.allclose(dreams.rewards[:, 2:], dreams.hallucination_signals.score[:, 2:], atol = 1e-5)
+    assert dreams.trim_prompt().hallucination_signals.score.shape == (2, 4)
+    assert combine_experiences(dreams.unbind()).hallucination_signals.score.shape == (2, 6)
+
+    buffer = Experience.create_memmap_replay_buffer(dreams, str(tmp_path / 'buf'), max_episodes = 4, max_timesteps = 8)
+    dreams.add_to_memmap_buffer(buffer)
+    loaded = Experience.from_buffer_dict(buffer.sample(batch_size = 2, timestep_level = False))
+    assert exists(loaded.hallucination_signals) and loaded.hallucination_signals.score.shape[0] == 2
+
+    shared = model.generate(time_steps = 4, num_steps = 2, batch_size = 4, prompt_latents = prompt_latents.repeat(2, 1, 1, 1, 1), prompt_discrete_actions = prompt_actions.repeat(2, 1, 1), share_noise_groups = 4, num_denoising_seeds = 1, return_decoded_video = False)
+    assert shared.shape == (4, 4, 2, 8)
+
+    policy_loss, value_loss = model.learn_from_experience(dreams, only_learn_policy_value_heads = True)
+    (policy_loss + value_loss).backward()
+    assert torch.isfinite(policy_loss) and torch.isfinite(value_loss)
+
+@param('action_space', ('discrete', 'multi_discrete', 'continuous'))
+def test_curiosity_exploration_e2e(action_space):
+    from dreamer4 import VideoTokenizer, DynamicsWorldModel
+    from dreamer4.mocks import MockEnv
+
+    torch.manual_seed(0)
+
+    tokenizer = VideoTokenizer(dim = 16, dim_latent = 8, patch_size = 8, image_size = 16, num_latent_tokens = 2, encoder_depth = 1, decoder_depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8, lpips_loss_weight = 0.)
+
+    action_kwargs = dict(
+        discrete = dict(num_discrete_actions = 4),
+        multi_discrete = dict(num_discrete_actions = (3, 2)),
+        continuous = dict(num_discrete_actions = 0, num_continuous_actions = 2)
+    )[action_space]
+
+    model = DynamicsWorldModel(dim = 16, dim_latent = 8, max_steps = 8, num_latent_tokens = 2, num_spatial_tokens = 2, num_register_tokens = 1, video_tokenizer = tokenizer, depth = 1, time_block_every = 1, attn_heads = 2, attn_dim_head = 8, **action_kwargs)
+
+    selected, scores = model.curiosity_plan(torch.randn(2, 1, 1, 2, 8).tanh(), horizon = 2, num_candidates = 8, num_steps = 2, num_seeds = 2, cem_iters = 2, return_scores = True)
+    assert scores.shape == (2,) and torch.isfinite(scores).all()
+
+    if action_space == 'continuous':
+        assert selected.continuous.shape == (2, 2, 2) and (selected.continuous >= 0.).all() and (selected.continuous <= 1.).all()
+    else:
+        assert selected.discrete.shape == (2, 2, 1 if action_space == 'discrete' else 2)
+
+    if action_space != 'discrete':
+        return
+
+    mock_env = MockEnv((16, 16), vectorized = False, num_envs = 1, terminate_after_step = 4)
+
+    exp_mpc = model.interact_with_env(mock_env, max_timesteps = 4, env_is_vectorized = False, curiosity_explore = True, curiosity_replan_every = 2, curiosity_epsilon = 0.1, curiosity_plan_kwargs = dict(horizon = 2, num_candidates = 8, num_steps = 2, num_seeds = 2))
+    assert exp_mpc.actions.discrete.shape[1] >= 4
+
+    exp_bonus = model.interact_with_env(mock_env, max_timesteps = 4, env_is_vectorized = False, curiosity_bonus_weights = (1., 1., 1.), curiosity_bonus_replaces_reward = True, curiosity_bonus_kwargs = dict(num_steps = 2, num_seeds = 2))
+    assert torch.allclose(exp_bonus.rewards[:, :4], exp_bonus.hallucination_signals.score[:, :4], atol = 1e-5)
+
+    policy_loss, value_loss = model.learn_from_experience(exp_bonus)
+    (policy_loss + value_loss).backward()
+    assert torch.isfinite(policy_loss) and torch.isfinite(value_loss)

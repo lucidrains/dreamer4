@@ -68,6 +68,7 @@ from torch_einops_utils import (
     repeat_interleave_to_match,
     safe_stack,
     safe_cat,
+    slice_right_at_dim,
     tree_flatten_with_inverse,
     tree_map_tensor,
     exclusive_cumsum,
@@ -77,7 +78,18 @@ from torch_einops_utils import (
 
 from torch_einops_utils.device import move_inputs_to_module_device
 from torch_einops_utils.save_load import save_load
-from torch_einops_utils.shape import size, is_shape
+from torch_einops_utils.shape import size, is_shape, assert_shape
+
+from dreamer4.hallucination import (
+    Actions,
+    HallucinationSignals,
+    DenoiseTrace,
+    TokenizerResidual,
+    HallucinationEstimator,
+    CuriosityController,
+    action_shuffle_ratio as compute_action_shuffle_ratio,
+    curiosity_plan as plan_curiosity_actions
+)
 
 # ein related
 
@@ -140,8 +152,6 @@ Predictions = namedtuple('Predictions', ['flow', 'proprioception', 'state'])
 
 Embeds = namedtuple('Embeds', ['agent', 'state_pred', 'actor', 'critic'], defaults=(None, None))
 
-Actions = namedtuple('Actions', ['discrete', 'continuous'])
-
 MaybeTensor = Tensor | None
 
 @dataclass
@@ -159,6 +169,7 @@ class Experience:
     log_probs: Actions | None = None
     old_action_unembeds: Actions | None = None
     values: MaybeTensor = None
+    hallucination_signals: HallucinationSignals | None = None
     step_size: int | None = None
     lens: MaybeTensor = None
     is_truncated: MaybeTensor = None
@@ -201,6 +212,8 @@ class Experience:
             if isinstance(v, Actions):
                 if exists(v.discrete):    target[f'{k}_discrete'] = v.discrete
                 if exists(v.continuous):  target[f'{k}_continuous'] = v.continuous
+            elif isinstance(v, HallucinationSignals):
+                target.update(v.to_flat_dict(f'{k}_'))
             elif exists(v):
                 if k == 'video':
                     v = rearrange(v, 'b ... c t h w -> b t ... c h w')
@@ -246,7 +259,13 @@ class Experience:
             k = f.name
             disc_key, cont_key = f'{k}_discrete', f'{k}_continuous'
 
-            # specially handle actions, which were flattened to discrete and continuous keys
+            # specially handle actions and hallucination signals, which were flattened by field name
+
+            if k == 'hallucination_signals':
+                parsed_signals = HallucinationSignals.from_flat_dict(data_dict, f'{k}_')
+                if exists(parsed_signals):
+                    kwargs[k] = parsed_signals
+                continue
 
             if disc_key in data_dict or cont_key in data_dict:
                 kwargs[k] = Actions(data_dict.get(disc_key), data_dict.get(cont_key))
@@ -291,7 +310,7 @@ class Experience:
         return self.__class__(**experience_dict)
 
     def trim_prompt(self, prompt_len: int | None = None, horizon: int | None = None):
-        prompted = [t for t in (self.latents, self.proprio, self.critic_state, self.rewards, *(self.actions or ())) if exists(t)]
+        prompted = [t for t in (self.latents, self.proprio, self.critic_state, self.rewards, *(self.actions or ()), *(self.hallucination_signals.tensors() if exists(self.hallucination_signals) else ())) if exists(t)]
         generated = [t for t in (self.agent_embed, self.actor_embed, self.critic_embed, self.values, *(self.log_probs or ()), *(self.old_action_unembeds or ())) if exists(t)]
 
         prompt_len = default(prompt_len, (self.time_steps - self.values.shape[1]) if exists(self.values) else 0)
@@ -335,6 +354,7 @@ class Experience:
             log_probs = tree_map_tensor(trim_g, self.log_probs),
             old_action_unembeds = tree_map_tensor(trim_g, self.old_action_unembeds),
             values = trim_g(self.values),
+            hallucination_signals = tree_map_tensor(trim_p, self.hallucination_signals),
             lens = lens,
             episode_return = episode_return
         )
@@ -348,7 +368,7 @@ class Experience:
             seq_len = int(self.lens[b].item()) if exists(self.lens) else time
 
             def slice_field(name, v):
-                if not exists(v) or (not is_tensor(v) and not isinstance(v, Actions)):
+                if not exists(v) or (not is_tensor(v) and not isinstance(v, (Actions, HallucinationSignals))):
                     return v
 
                 is_meta = is_meta_field(name)
@@ -4104,8 +4124,20 @@ class StateTokenizer(Module):
         else:
             raise ValueError(f'unknown loss_fn {loss_fn}')
 
-    def latent_disagreement(self, latents: Tensor, **kwargs) -> Tensor:
-        raise NotImplementedError
+    @torch.no_grad()
+    @temp_eval
+    def latent_disagreement(
+        self,
+        latents: Tensor,
+        rms: bool = False,
+        **kwargs
+    ) -> Tensor:
+        recon_state = self.decode(latents)
+        recon_latents = self.encode(recon_state)
+
+        loss = F.mse_loss(recon_latents, latents, reduction = 'none')
+        loss = reduce(loss, 'b t ... -> b t', 'mean')
+        return loss.clamp(min = 0.).sqrt() if rms else loss
 
     @torch.no_grad()
     @eval_decorator
@@ -4708,14 +4740,15 @@ class SpaceTimeTokenizer(Module):
         return self.forward(video, return_latents = True)
 
     @torch.no_grad()
+    @temp_eval
     def latent_disagreement(
         self,
         latents,
         height = None,
         width = None,
-        clip_decoded_video: bool = False
+        clip_decoded_video: bool = False,
+        rms: bool = False
     ):
-        self.eval()
         height = default(height, self.image_height)
         width = default(width, self.image_width)
         recon_video = self.decode_step(latents, height = height, width = width)
@@ -4727,7 +4760,7 @@ class SpaceTimeTokenizer(Module):
 
         loss = F.mse_loss(recon_latents, latents, reduction = 'none')
         loss = reduce(loss, 'b t ... -> b t', 'mean')
-        return loss
+        return loss.clamp(min = 0.).sqrt() if rms else loss
 
     def decode_step(
         self,
@@ -5518,7 +5551,9 @@ class DynamicsWorldModel(Module):
         policy_head_mlp_activation: Activation = 'silu',
         agent_state_pred_mlp_activation: Activation = 'silu',
         state_terminal_pred_mlp_activation: Activation = 'silu',
-        value_head_mlp_activation: Activation = 'silu'
+        value_head_mlp_activation: Activation = 'silu',
+        hallucination: HallucinationEstimator | None = None,
+        hallucination_kwargs: dict = dict()
     ):
         super().__init__()
         self.dim = dim
@@ -6086,6 +6121,10 @@ class DynamicsWorldModel(Module):
 
         self.register_buffer('zero', tensor(0.), persistent = False)
 
+        # modular hallucination estimator (Hansen & Wang, 2026)
+
+        self.hallucination = default(hallucination, HallucinationEstimator(**hallucination_kwargs))
+
     @property
     def replay_buffer_fields(self):
         fields = dict(
@@ -6400,7 +6439,16 @@ class DynamicsWorldModel(Module):
         action_filter_gamma = 0.99,
         action_filter_context = 32,
         action_filter_num_steps = 2,
-        action_filter_value_coef = 1.
+        action_filter_value_coef = 1.,
+        curiosity_explore = False,
+        curiosity_replan_every = 2,
+        curiosity_context = 8,
+        curiosity_epsilon = 0.,
+        curiosity_plan_kwargs: dict = dict(),
+        curiosity_bonus_weights: str | tuple[float, float, float] | dict[str, float] | None = None,
+        curiosity_bonus_context = 8,
+        curiosity_bonus_replaces_reward = False,
+        curiosity_bonus_kwargs: dict = dict()
     ):
         device = self.device
 
@@ -6491,6 +6539,19 @@ class DynamicsWorldModel(Module):
         obs = init_obs
         curr_image = image_frame
         curr_state = state_frame
+
+        # curiosity planning and online hallucination signal tracking
+
+        curiosity_controller = CuriosityController(
+            replan_every = curiosity_replan_every,
+            context_len = curiosity_context,
+            epsilon = curiosity_epsilon,
+            **curiosity_plan_kwargs
+        ) if (curiosity_explore and self.action_embedder.has_actions) else None
+
+        env_step_count = 0
+        track_online_hallucination = exists(curiosity_bonus_weights)
+        acc_env_signals = HallucinationSignals.empty()
 
         while not done_flag.all():
             if exists(obs_to_latents_fn):
@@ -6588,7 +6649,19 @@ class DynamicsWorldModel(Module):
 
             sampled_discrete_actions, sampled_continuous_actions = self.action_embedder.sample(policy_embed, pred_head_index = 0, squeeze = True)
 
-            if num_action_candidates > 1 and self.action_embedder.has_actions:
+            tail = lambda t, length: slice_right_at_dim(t, length, dim = 1) if exists(t) and length > 0 else None
+
+            if exists(curiosity_controller):
+                sampled_discrete_actions, sampled_continuous_actions = curiosity_controller.act(
+                    self,
+                    acc_latents,
+                    discrete_actions = discrete_actions,
+                    continuous_actions = continuous_actions,
+                    proprio = accumulated_proprio,
+                    remaining_steps = max_timesteps - env_step_count
+                )
+
+            elif num_action_candidates > 1 and self.action_embedder.has_actions:
                 assert action_filter_num_steps >= 2, 'action filtering requires at least 2 denoising steps'
 
                 is_single_discrete = self.action_embedder.num_discrete_action_types == 1 and not self.action_embedder.has_continuous_actions
@@ -6615,7 +6688,6 @@ class DynamicsWorldModel(Module):
                     )
 
                 context_len = min(acc_latents.shape[1], action_filter_context) if exists(action_filter_context) else acc_latents.shape[1]
-                tail = lambda t, length: t[:, -length:] if exists(t) and length > 0 else None
 
                 selected_actions = self.filter_actions(
                     latents = tail(acc_latents, context_len),
@@ -6692,6 +6764,34 @@ class DynamicsWorldModel(Module):
                 state_entropy = reduce(dist.entropy(), 'b 1 v n d -> b 1', 'mean')
                 reward = reward + state_entropy * self.state_entropy_bonus_weight
 
+            # maybe Hansen & Wang hallucination curiosity bonus for online exploration
+
+            if track_online_hallucination:
+                seq_len = size(acc_latents, 'b [t] ...')
+                ctx_len = min(seq_len, curiosity_bonus_context) if exists(curiosity_bonus_context) else seq_len
+                bonus_kwargs = dict(curiosity_bonus_kwargs)
+                bonus_kwargs.setdefault('num_steps', 4)
+                bonus_kwargs.setdefault('num_seeds', 2)
+                if bonus_kwargs.get('use_running_motion', False):
+                    bonus_kwargs.setdefault('update_running_motion', True)
+
+                step_signals = self.hallucination.score_rollout(
+                    self,
+                    prompt_latents = tail(acc_latents, ctx_len),
+                    discrete_actions = tail(discrete_actions, ctx_len),
+                    continuous_actions = tail(continuous_actions, ctx_len),
+                    prompt_proprio = tail(accumulated_proprio, ctx_len),
+                    horizon = 1,
+                    signal_weights = curiosity_bonus_weights,
+                    **bonus_kwargs
+                )
+
+                acc_env_signals = acc_env_signals.concat(step_signals, dim = 1)
+
+                if exists(step_signals.score):
+                    reward = step_signals.score if curiosity_bonus_replaces_reward else (reward + step_signals.score)
+
+            env_step_count += 1
             rewards = safe_cat((rewards, reward), dim = 1)
 
             acc_agent_embed = safe_cat((acc_agent_embed, one_agent_embed), dim = 1)
@@ -6798,6 +6898,9 @@ class DynamicsWorldModel(Module):
                     rewards, discrete_actions, discrete_log_probs, continuous_actions, continuous_log_probs
                 ))
 
+                if not acc_env_signals.is_empty():
+                    acc_env_signals = acc_env_signals.pad_right(1, dim = 1)
+
                 # safely append latents, and only append agent / policy embeds if they are being stored
 
                 acc_latents = safe_cat((acc_latents, bootstrap_latents), dim = 1)
@@ -6839,6 +6942,7 @@ class DynamicsWorldModel(Module):
             log_probs = Actions(discrete_log_probs, continuous_log_probs),
             values = values,
             old_action_unembeds = old_action_unembeds,
+            hallucination_signals = None if acc_env_signals.is_empty() else acc_env_signals,
             agent_embed = acc_agent_embed if store_agent_embed else None,
             actor_embed = acc_actor_embed if store_agent_embed else None,
             critic_embed = acc_critic_embed if store_agent_embed else None,
@@ -7334,6 +7438,7 @@ class DynamicsWorldModel(Module):
         return_log_probs_and_values = False,
         return_for_policy_optimization = False,
         return_time_cache = False,
+        return_hallucination_signals = False,
         store_agent_embed = True,
         store_old_action_unembeds = True,
         prompt: Tensor | None = None,           # (b c t h w) or (b c h w)
@@ -7348,7 +7453,25 @@ class DynamicsWorldModel(Module):
         discrete_temperature = 1.,
         continuous_temperature = 1.,
         share_noise_groups = 1,
+        num_denoising_seeds = 1,
+        curiosity_reward_weights: str | tuple[float, float, float] | dict[str, float] | None = None,
+        curiosity_replaces_reward = False,
+        hallucination_kwargs: dict = dict()
     ): # (b t n d) | (b c t h w)
+
+        # hallucination signals (Hansen & Wang, 2026)
+
+        has_curiosity_reward = exists(curiosity_reward_weights)
+        score_kwargs = dict(hallucination_kwargs)
+        compute_all_signals = score_kwargs.pop('compute_all', return_hallucination_signals)
+
+        signal_weights = self.hallucination.resolve_weights(curiosity_reward_weights)
+        n_seeds = self.hallucination.resolve_num_seeds(signal_weights, num_denoising_seeds, has_curiosity_reward)
+        track_signals = return_hallucination_signals or has_curiosity_reward or n_seeds > 1
+        track_substeps = track_signals and self.hallucination.needs_substeps(signal_weights, compute_all_signals)
+
+        if has_curiosity_reward:
+            return_rewards_per_frame = True
 
         # handy flag for returning generations for rl
 
@@ -7471,6 +7594,9 @@ class DynamicsWorldModel(Module):
         decoded_discrete_actions = prompt_discrete_actions
         decoded_continuous_actions = prompt_continuous_actions
 
+        if exists(decoded_discrete_actions) and is_shape(decoded_discrete_actions, 'b t'):
+            decoded_discrete_actions = rearrange(decoded_discrete_actions, 'b t -> b t 1')
+
         if return_agent_actions:
             num_discrete = self.action_embedder.num_discrete_action_types
             num_continuous = self.action_embedder.num_continuous_action_types
@@ -7502,6 +7628,10 @@ class DynamicsWorldModel(Module):
         acc_critic_embed = None
         acc_policy_embed = None
 
+        # hallucination signal accumulator
+
+        acc_signals = HallucinationSignals.empty()
+
         # rewards
 
         decoded_rewards = None
@@ -7523,6 +7653,23 @@ class DynamicsWorldModel(Module):
         decoded_lens = full((batch_size,), time_steps, device = self.device)
 
         should_predict_terminals = return_terminals and self.predict_terminals
+
+        # expand across independent denoising seeds when num_seeds > 1
+
+        expand_seeds = lambda t: t.repeat_interleave(n_seeds, dim = 0) if (n_seeds > 1 and is_shape(t, 'b ...')) else t
+
+        # derive flow, based on whether in x-space or not
+
+        def denoise_step(pred, noised, signal_levels):
+            if self.pred_orig_latent:
+                times = self.get_times_from_signal_level(signal_levels)
+                aligned_times, _ = align_dims_left((times, noised))
+
+                flow = (pred - noised) / (1. - aligned_times)
+            else:
+                flow = pred
+
+            return flow * (step_size / self.max_steps)
 
         # while all the frames of the video (per latent) is not generated
 
@@ -7546,108 +7693,80 @@ class DynamicsWorldModel(Module):
             noise_groups = share_noise_groups if divisible_by(batch_size, share_noise_groups) else 1
             noise_batch = batch_size // noise_groups
 
-            noised_latent = randn((noise_batch, 1, self.num_video_views, *latent_shape), device = self.device).repeat_interleave(noise_groups, dim = 0)
+            def sample_noise(*shape):
+                z = randn((noise_batch, n_seeds, 1, *shape), device = self.device)
+                return repeat(z, 'b s 1 ... -> (b g s) 1 ...', g = noise_groups).clone()
 
-            noised_proprio = None
+            noised_latent = sample_noise(self.num_video_views, *latent_shape)
+            noised_proprio = sample_noise(self.dim_proprio) if has_proprio else None
 
-            if has_proprio:
-                noised_proprio = randn((noise_batch, 1, self.dim_proprio), device = self.device).repeat_interleave(noise_groups, dim = 0)
+            # prepare shared context & action conditioning for this timestep
 
-            # denoising steps
+            noised_context = latents.lerp(past_latents_context_noise, context_signal_noise) # the paragraph after eq (8)
+            noised_proprio_context = proprio.lerp(past_proprio_context_noise, context_signal_noise) if has_proprio else None
 
-            num_iterations = num_steps + int(take_extra_step)
+            curr_discrete = pad_right_at_dim_to(decoded_discrete_actions[:, :curr_time_steps], curr_time_steps, dim = 1) if (exists(decoded_discrete_actions) and not is_empty(decoded_discrete_actions)) else None
+            curr_continuous = pad_right_at_dim_to(decoded_continuous_actions[:, :curr_time_steps], curr_time_steps, dim = 1) if (exists(decoded_continuous_actions) and not is_empty(decoded_continuous_actions)) else None
 
-            for step in range(num_iterations):
+            denoise_batch = batch_size * n_seeds
+            denoise_context, denoise_proprio_context, denoise_rewards, denoise_tasks, denoise_genes, denoise_discrete, denoise_continuous, denoise_aug_id = map(
+                expand_seeds,
+                (noised_context, noised_proprio_context, decoded_rewards, tasks, latent_gene_ids, curr_discrete, curr_continuous, aug_id)
+            )
+            denoise_time_cache = None if n_seeds > 1 else time_cache
 
-                is_last_step = (step + 1) == num_iterations
+            # denoising steps, optionally recording clean-target predictions across substeps
 
-                # clamp signal levels to max_steps - 1 for the extra clean step
+            step_preds = []
+
+            for step in range(num_steps):
 
                 signal_levels_val = min(step * step_size, self.max_steps - 1)
-                signal_levels = full((batch_size, 1), signal_levels_val, dtype = torch.long, device = self.device)
+                signal_levels = full((denoise_batch, 1), signal_levels_val, dtype = torch.long, device = self.device)
 
-                # noising past latent context
-
-                noised_context = latents.lerp(past_latents_context_noise, context_signal_noise) # the paragraph after eq (8)
-
-                noised_latent_with_context, pack_context_shape = pack((noised_context, noised_latent), 'b * v n d')
-
-                # handle proprio
+                noised_latent_with_context, pack_context_shape = pack((denoise_context, noised_latent), 'b * v n d')
 
                 noised_proprio_with_context = None
-
                 if has_proprio:
-                    noised_proprio_context = proprio.lerp(past_proprio_context_noise, context_signal_noise)
-                    noised_proprio_with_context, _ = pack((noised_proprio_context, noised_proprio), 'b * d')
+                    noised_proprio_with_context, _ = pack((denoise_proprio_context, noised_proprio), 'b * d')
 
-                # proper signal levels
-
-                signal_levels_with_context = F.pad(signal_levels, (curr_time_steps, 0), value = self.max_steps - 1)
-
-                # action conditioning
-
-                curr_discrete = None
-                if exists(decoded_discrete_actions) and not is_empty(decoded_discrete_actions):
-                    curr_discrete = decoded_discrete_actions[:, :curr_time_steps]
-                    curr_discrete = pad_right_at_dim_to(curr_discrete, curr_time_steps, dim = 1)
-
-                curr_continuous = None
-                if exists(decoded_continuous_actions) and not is_empty(decoded_continuous_actions):
-                    curr_continuous = decoded_continuous_actions[:, :curr_time_steps]
-                    curr_continuous = pad_right_at_dim_to(curr_continuous, curr_time_steps, dim = 1)
-
-                # forward for prediction
+                signal_levels_with_context = pad_left_at_dim(signal_levels, curr_time_steps, value = self.max_steps - 1)
 
                 pred, (embeds, next_time_cache) = self.forward(
                     latents = noised_latent_with_context,
                     signal_levels = signal_levels_with_context,
                     step_sizes = step_size,
-                    rewards = decoded_rewards,
-                    tasks = tasks,
-                    latent_gene_ids = latent_gene_ids,
-                    discrete_actions = curr_discrete,
-                    continuous_actions = curr_continuous,
+                    rewards = denoise_rewards,
+                    tasks = denoise_tasks,
+                    latent_gene_ids = denoise_genes,
+                    discrete_actions = denoise_discrete,
+                    continuous_actions = denoise_continuous,
                     proprio = noised_proprio_with_context,
-                    time_cache = time_cache,
-                    aug_id = aug_id,
+                    time_cache = denoise_time_cache,
+                    aug_id = denoise_aug_id,
                     latent_is_noised = True,
                     latent_has_view_dim = True,
                     return_pred_only = True,
                     return_intermediates = True,
                 )
 
-                if use_time_cache and is_last_step:
-                    time_cache = next_time_cache
-
-                # early break if taking an extra step for agent embedding off cleaned latents for decoding
-
-                if take_extra_step and is_last_step:
-                    break
-
-                # maybe proprio
-
                 pred_proprio = pred.proprioception
                 pred = pred.flow
-
-                # unpack pred
 
                 _, pred = unpack(pred, pack_context_shape, 'b * v n d')
 
                 if has_proprio:
                     _, pred_proprio = unpack(pred_proprio, pack_context_shape, 'b * d')
 
-                # derive flow, based on whether in x-space or not
+                # record clean-target predictions across Euler substeps for substep hallucination signals
 
-                def denoise_step(pred, noised, signal_levels):
+                if track_substeps:
                     if self.pred_orig_latent:
-                        times = self.get_times_from_signal_level(signal_levels)
-                        aligned_times, _ = align_dims_left((times, noised))
-
-                        flow = (pred - noised) / (1. - aligned_times)
+                        clean_pred = pred
                     else:
-                        flow = pred
-
-                    return flow * (step_size / self.max_steps)
+                        times, _ = align_dims_left((self.get_times_from_signal_level(signal_levels), noised_latent))
+                        clean_pred = noised_latent + (1. - times) * pred
+                    step_preds.append(clean_pred)
 
                 # denoise
 
@@ -7656,10 +7775,69 @@ class DynamicsWorldModel(Module):
                 if has_proprio:
                     noised_proprio += denoise_step(pred_proprio, noised_proprio, signal_levels)
 
-            denoised_latent = noised_latent # it is now denoised
+            # collapse multi-seed predictions to denoised latent
 
-            if has_proprio:
-                denoised_proprio = noised_proprio
+            preds_seeds = rearrange(noised_latent, '(b s) 1 v n d -> b s 1 v n d', b = batch_size, s = n_seeds) if n_seeds > 1 else None
+            denoised_latent = reduce(preds_seeds, 'b s 1 v n d -> b 1 v n d', 'mean') if exists(preds_seeds) else noised_latent
+            denoised_proprio = reduce(noised_proprio, '(b s) 1 d -> b 1 d', 'mean', b = batch_size, s = n_seeds) if (has_proprio and n_seeds > 1) else noised_proprio
+
+            # extra clean step for agent embeddings and KV cache update
+
+            if take_extra_step:
+                clean_signal_levels = full((batch_size, 1), self.max_steps - 1, dtype = torch.long, device = self.device)
+                clean_signal_levels_with_context = pad_left_at_dim(clean_signal_levels, curr_time_steps, value = self.max_steps - 1)
+
+                clean_latent_with_context, _ = pack((noised_context, denoised_latent), 'b * v n d')
+
+                clean_proprio_with_context = None
+                if has_proprio:
+                    clean_proprio_with_context, _ = pack((noised_proprio_context, denoised_proprio), 'b * d')
+
+                _, (embeds, next_time_cache) = self.forward(
+                    latents = clean_latent_with_context,
+                    signal_levels = clean_signal_levels_with_context,
+                    step_sizes = step_size,
+                    rewards = decoded_rewards,
+                    tasks = tasks,
+                    latent_gene_ids = latent_gene_ids,
+                    discrete_actions = curr_discrete,
+                    continuous_actions = curr_continuous,
+                    proprio = clean_proprio_with_context,
+                    time_cache = time_cache,
+                    aug_id = aug_id,
+                    latent_is_noised = True,
+                    latent_has_view_dim = True,
+                    return_pred_only = True,
+                    return_intermediates = True,
+                )
+
+                if use_time_cache:
+                    time_cache = next_time_cache
+
+            # evaluate modular hallucination signals on this denoising trace
+
+            step_signals = None
+
+            if track_signals:
+                stacked_step_preds = maybe(rearrange)(safe_stack(step_preds), 'k (b s) 1 v n d -> k b 1 s v n d', b = batch_size, s = n_seeds)
+
+                trace = DenoiseTrace(
+                    denoised_latent = denoised_latent,
+                    prev_latent = latents[:, -1:] if curr_time_steps > 0 else None,
+                    step_preds = stacked_step_preds,
+                    seed_preds = preds_seeds,
+                    embeds = embeds if take_extra_step else None
+                )
+
+                step_signals = self.hallucination.score_step(
+                    self,
+                    trace,
+                    weights = signal_weights,
+                    compute_all = compute_all_signals,
+                    **score_kwargs
+                )
+
+                acc_signals = acc_signals.concat(step_signals, dim = 1)
 
             # predictions off agent token embedding on the last denoising step
 
@@ -7671,9 +7849,17 @@ class DynamicsWorldModel(Module):
                 one_critic_agent_embed = default(embeds.critic, embeds.agent)[:, -1:, agent_index]
 
             if return_rewards_per_frame:
-                pooled_latents = reduce(denoised_latent, 'b t v n d -> b t d', 'mean')
-                reward_logits = self.to_latent_state_reward_pred(pooled_latents)
-                pred_reward = self.reward_encoder.bins_to_scalar_value(reward_logits)
+                hallucination_score = step_signals.score if exists(step_signals) else None
+
+                if has_curiosity_reward and curiosity_replaces_reward and exists(hallucination_score):
+                    pred_reward = hallucination_score
+                else:
+                    pooled_latents = reduce(denoised_latent, 'b t v n d -> b t d', 'mean')
+                    reward_logits = self.to_latent_state_reward_pred(pooled_latents)
+                    pred_reward = self.reward_encoder.bins_to_scalar_value(reward_logits)
+
+                    if has_curiosity_reward and exists(hallucination_score):
+                        pred_reward = pred_reward + hallucination_score
 
                 decoded_rewards = cat((decoded_rewards, pred_reward), dim = 1)
 
@@ -7792,7 +7978,7 @@ class DynamicsWorldModel(Module):
 
         # only return video or latent if not requesting anything else, for first stage training
 
-        if not has_at_least_one(return_rewards_per_frame, return_agent_actions, has_proprio):
+        if not has_at_least_one(return_rewards_per_frame, return_agent_actions, has_proprio, return_hallucination_signals):
             if not self.video_has_multi_view:
                 latents = rearrange(latents, 'b t 1 ... -> b t ...')
 
@@ -7817,6 +8003,13 @@ class DynamicsWorldModel(Module):
             step_mask = lens_to_mask(decoded_lens, time_dim)
             episode_return = einsum(decoded_rewards, step_mask.float(), 'b t, b t -> b')
 
+        # pack hallucination signals aligned with full trajectory (prompt frames zero-padded)
+
+        hallucination_signals = None
+
+        if track_signals and (return_hallucination_signals or has_curiosity_reward) and not acc_signals.is_empty():
+            hallucination_signals = acc_signals.pad_left(prompt_time, value = 0., dim = 1)
+
         # experience
 
         old_action_unembeds = None
@@ -7832,6 +8025,7 @@ class DynamicsWorldModel(Module):
             actor_embed = acc_actor_embed if store_agent_embed else None,
             critic_embed = acc_critic_embed if store_agent_embed else None,
             old_action_unembeds = old_action_unembeds,
+            hallucination_signals = hallucination_signals,
             step_size = step_size,
             agent_index = agent_index,
             lens = decoded_lens,
@@ -7965,6 +8159,20 @@ class DynamicsWorldModel(Module):
             shrink_perturb_factors = shrink_perturb_factors
         )
 
+    # hallucination signals & curiosity exploration (delegates to dreamer4.hallucination)
+
+    @torch.no_grad()
+    def compute_hallucination_signals(self, **kwargs):
+        return self.hallucination.score_rollout(self, **kwargs)
+
+    @torch.no_grad()
+    def action_shuffle_ratio(self, **kwargs):
+        return compute_action_shuffle_ratio(self, **kwargs)
+
+    @torch.no_grad()
+    def curiosity_plan(self, latents: Tensor, **kwargs):
+        return plan_curiosity_actions(self, latents, **kwargs)
+
     def forward(
         self,
         *,
@@ -8001,101 +8209,31 @@ class DynamicsWorldModel(Module):
         time_modifier_fn: Callable | None = None,
         return_tem_preds = False,
         return_latent_disagreement: bool = False,
-        return_latent_disagreement_clip_decoded: bool = False
+        return_latent_disagreement_clip_decoded: bool = False,
+        return_latent_disagreement_rms: bool = False
     ):
         # handle video, audio, state, or latents
 
-        has_raw_modalities = any([exists(i) for i in (video, audio, state)])
-        assert has_raw_modalities ^ exists(latents), 'either raw modalities (video, audio, state) or latents must be provided, but not both'
-
-        # standardize view dimension
-
-        if not self.video_has_multi_view:
-            if exists(video):
-                video = rearrange(video, 'b ... -> b 1 ...')
-
-            if exists(audio):
-                audio = rearrange(audio, 'b ... -> b 1 ...')
-
-            if exists(state):
-                state = rearrange(state, 'b ... -> b 1 ...')
-
-            if exists(latents) and not latent_has_view_dim and not is_shape(latents, 'b t v n d'):
-                latents = rearrange(latents, 'b t ... -> b t 1 ...')
-
-        # if raw modalities passed in, tokenize
-
-        if has_raw_modalities:
-            all_latents = tuple()
-
-            if exists(video):
-                assert video.ndim == 6
-
-                video_packed, unpack_views = pack_one(video, '* c t vh vw')
-                assert exists(self.video_tokenizer) or self.has_aux_image_encoder, 'video_tokenizer or aux_image_encoder must be passed in if training from raw video on dynamics model'
-
-                if exists(self.video_tokenizer):
-                    video_latents = self.video_tokenizer.tokenize(video_packed)
-                    video_latents = unpack_views(video_latents, '* t n d')
-                    video_latents = rearrange(video_latents, 'b v t n d -> b t v n d')
-                    all_latents = (*all_latents, video_latents)
-
-                if self.has_aux_image_encoder:
-                    aux_image_tokens = self.encode_aux_image_tokens(video_packed)
-                    aux_image_tokens = unpack_views(aux_image_tokens, '* t n d')
-                    aux_image_tokens = rearrange(aux_image_tokens, 'b v t n d -> b t v n d')
-                    all_latents = (*all_latents, aux_image_tokens)
-
-            if exists(audio):
-                assert audio.ndim == 5, 'audio should have shape (b v c t samples)'
-
-                audio_packed, unpack_views = pack_one(audio, '* c t samples')
-                assert exists(self.audio_tokenizer), 'audio_tokenizer must be passed in if training from raw audio on dynamics model'
-
-                audio_latents = self.audio_tokenizer.tokenize(audio_packed)
-                audio_latents = unpack_views(audio_latents, '* t n d')
-                audio_latents = rearrange(audio_latents, 'b v t n d -> b t v n d')
-                all_latents = (*all_latents, audio_latents)
-
-            if exists(state):
-                assert state.ndim == 4, 'state should have shape (b v t d)'
-                assert exists(self.state_tokenizer) or exists(self.state_to_latents), 'state_tokenizer or state_to_latents must be provided for state input'
-
-                state_packed, unpack_views = pack_one(state, '* t d')
-                if exists(self.state_tokenizer):
-                    state_latents = self.state_tokenizer.tokenize(state_packed)
-                else:
-                    state_latents = self.state_to_latents(state_packed)
-
-                state_latents = unpack_views(state_latents, '* t n d')
-                state_latents = rearrange(state_latents, 'b v t n d -> b t v n d')
-                all_latents = (*all_latents, state_latents)
-
-            latents = safe_cat(all_latents, dim = -2)
-
-        if latents.ndim == 4:
-            latents = rearrange(latents, 'b t v d -> b t v 1 d') # 1 latent edge case
-
-        assert latents.shape[-2:] == self.latent_shape, f'latents must have shape {self.latent_shape}, got {latents.shape[-2:]}'
-        assert latents.shape[2] == self.num_video_views, f'latents must have {self.num_video_views} views, got {latents.shape[2]}'
+        latents = self.encode_modalities_to_latents(
+            video = video,
+            audio = audio,
+            state = state,
+            latents = latents,
+            latent_has_view_dim = latent_has_view_dim
+        )
 
         if return_latent_disagreement:
             # Hansen et al. https://arxiv.org/abs/2606.27326
 
-            latents_for_residual = latents[..., :self.video_tokenizer.num_latent_tokens, :]
-
-            latents_packed = rearrange(latents_for_residual, 'b t v n d -> (b v) t n d')
-
-            residual = self.video_tokenizer.latent_disagreement(
-                latents_packed,
-                clip_decoded_video = return_latent_disagreement_clip_decoded
+            signal = self.hallucination.signals['tokenizer_residual'] if 'tokenizer_residual' in self.hallucination.signals else TokenizerResidual()
+            residual = signal.compute(
+                self,
+                latents,
+                clip_decoded_video = return_latent_disagreement_clip_decoded,
+                rms = return_latent_disagreement_rms
             )
 
-            residual = rearrange(residual, '(b v) t -> b v t', v = self.num_video_views)
-
-            # average over multiple views if present, otherwise squeeze
-
-            residual = reduce(residual, 'b v t -> b t', 'mean')
+            assert exists(residual), 'video_tokenizer or state_tokenizer must be defined to compute latent disagreement'
 
             return residual
 
@@ -9024,3 +9162,71 @@ class DynamicsWorldModel(Module):
             ret = (*ret, tem_pred_latents)
 
         return ret
+
+    def encode_modalities_to_latents(
+        self,
+        *,
+        video = None,
+        audio = None,
+        state = None,
+        latents = None,
+        latent_has_view_dim: bool = False
+    ) -> Tensor:
+        has_raw_modalities = any(exists(i) for i in (video, audio, state))
+        assert has_raw_modalities ^ exists(latents), 'either raw modalities (video, audio, state) or latents must be provided, but not both'
+
+        if not self.video_has_multi_view:
+            if exists(video):
+                video = rearrange(video, 'b ... -> b 1 ...')
+            if exists(audio):
+                audio = rearrange(audio, 'b ... -> b 1 ...')
+            if exists(state):
+                state = rearrange(state, 'b ... -> b 1 ...')
+            if exists(latents) and not latent_has_view_dim and not is_shape(latents, 'b t v n d'):
+                latents = rearrange(latents, 'b t ... -> b t 1 ...')
+
+        if has_raw_modalities:
+            all_latents = tuple()
+
+            if exists(video):
+                assert_shape(video, 'b v c t h w')
+
+                video_packed, unpack_views = pack_one(video, '* c t vh vw')
+                assert exists(self.video_tokenizer) or self.has_aux_image_encoder, 'video_tokenizer or aux_image_encoder must be passed in if training from raw video on dynamics model'
+
+                if exists(self.video_tokenizer):
+                    video_latents = self.video_tokenizer.tokenize(video_packed)
+                    video_latents = rearrange(unpack_views(video_latents, '* t n d'), 'b v t n d -> b t v n d')
+                    all_latents = (*all_latents, video_latents)
+
+                if self.has_aux_image_encoder:
+                    aux_image_tokens = self.encode_aux_image_tokens(video_packed)
+                    aux_image_tokens = rearrange(unpack_views(aux_image_tokens, '* t n d'), 'b v t n d -> b t v n d')
+                    all_latents = (*all_latents, aux_image_tokens)
+
+            if exists(audio):
+                assert_shape(audio, 'b v c t samples')
+
+                audio_packed, unpack_views = pack_one(audio, '* c t samples')
+                assert exists(self.audio_tokenizer), 'audio_tokenizer must be passed in if training from raw audio on dynamics model'
+
+                audio_latents = self.audio_tokenizer.tokenize(audio_packed)
+                audio_latents = rearrange(unpack_views(audio_latents, '* t n d'), 'b v t n d -> b t v n d')
+                all_latents = (*all_latents, audio_latents)
+
+            if exists(state):
+                assert_shape(state, 'b v t d')
+                assert exists(self.state_tokenizer) or exists(self.state_to_latents), 'state_tokenizer or state_to_latents must be provided for state input'
+
+                state_packed, unpack_views = pack_one(state, '* t d')
+                state_latents = self.state_tokenizer.tokenize(state_packed) if exists(self.state_tokenizer) else self.state_to_latents(state_packed)
+                state_latents = rearrange(unpack_views(state_latents, '* t n d'), 'b v t n d -> b t v n d')
+                all_latents = (*all_latents, state_latents)
+
+            latents = safe_cat(all_latents, dim = -2)
+
+        if is_shape(latents, 'b t v d'):
+            latents = rearrange(latents, 'b t v d -> b t v 1 d') # 1 latent edge case
+
+        assert_shape(latents, 'b t v n d', v = self.num_video_views, n = self.latent_shape[0], d = self.latent_shape[1])
+        return latents
