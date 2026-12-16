@@ -737,6 +737,47 @@ def test_bc_trainer(
 
     trainer()
 
+@param('pred_orig_latent', (False, True))
+def test_flow_loss_only_at_min_step_size(pred_orig_latent):
+    # eq (7) of Dreamer 4 - the flow loss is for the smallest step size, larger step sizes get the shortcut loss alone
+
+    from dreamer4.dreamer4 import DynamicsWorldModel
+
+    def losses_for(prob_shortcut_train):
+        torch.manual_seed(0)
+
+        world_model = DynamicsWorldModel(
+            dim = 32,
+            dim_latent = 16,
+            num_latent_tokens = 1,
+            num_spatial_tokens = 4,
+            depth = 2,
+            max_steps = 16,
+            pred_orig_latent = pred_orig_latent,
+            prob_shortcut_train = prob_shortcut_train
+        )
+
+        latents = torch.randn(4, 5, 1, 16).tanh()
+        _, losses = world_model(latents = latents, return_all_losses = True)
+        return world_model, losses
+
+    # shortcut batch - every step size is larger than d_min, so no flow loss and no gradient from it
+
+    world_model, losses = losses_for(1.)
+
+    assert losses.flow.item() == 0.
+    assert losses.shortcut.item() > 0.
+
+    losses.shortcut.backward()
+    assert world_model.step_size_embed.weight.grad[1:].abs().sum() > 0.
+
+    # flow batch - step size is d_min, trained by the flow loss
+
+    _, losses = losses_for(0.)
+
+    assert losses.flow.item() > 0.
+    assert losses.shortcut.item() == 0.
+
 def test_dream_trainer():
     from dreamer4.dreamer4 import DynamicsWorldModel
 
