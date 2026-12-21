@@ -857,9 +857,10 @@ class BehaviorCloneTrainer(Module):
         ema_decay = 0.999,
         grad_accum_every = 1,
         self_flow = False,
-        self_flow_student_layer = -3,
-        self_flow_layer = -1,
-        self_flow_loss_weight = 1.0,
+        self_flow_student_layer: float | int = 0.3,
+        self_flow_layer: float | int = 0.7,
+        self_flow_loss_weight = 0.8,
+        self_flow_mask_ratio = 0.25,
         self_flow_kwargs: dict = dict(),
         collate_fn = None,
         custom_sample_fn = None,
@@ -907,22 +908,29 @@ class BehaviorCloneTrainer(Module):
         # self-flow distillation
 
         self.self_flow = self_flow
-        self.self_flow_loss_weight = self_flow_loss_weight
+        self.use_ema = use_ema or self_flow
+        self.ema_decay = ema_decay
 
+        self.ema_model = None
         self.self_flow_module = None
 
         if self_flow:
-            use_ema = True
+            ema_kwargs = dict(beta = self.ema_decay) | self_flow_kwargs.get('ema_kwargs', dict())
+            sf_kwargs = dict(mask_ratio = self_flow_mask_ratio) | self_flow_kwargs | dict(ema_kwargs = ema_kwargs)
 
             self.self_flow_module = SelfFlow(
                 model = model,
-                student_layer = self_flow_student_layer,
-                teacher_layer = self_flow_layer,
-                **self_flow_kwargs
+                student_align_layer = self_flow_student_layer,
+                teacher_align_layer = self_flow_layer,
+                repr_loss_weight = self_flow_loss_weight,
+                **sf_kwargs
             )
 
-        self.use_ema = use_ema
-        self.ema_decay = ema_decay
+            if isinstance(self.self_flow_module.teacher_model, EMA):
+                self.ema_model = self.self_flow_module.teacher_model
+
+        elif self.use_ema and self.accelerator.is_main_process:
+            self.ema_model = EMA(self.model, beta = self.ema_decay)
 
         # optimizer
 
@@ -935,7 +943,7 @@ class BehaviorCloneTrainer(Module):
         muon_params = list(model.muon_parameters()) if hasattr(model, 'muon_parameters') else []
 
         if exists(self.self_flow_module):
-            model_params.extend(self.self_flow_module.parameters())
+            model_params.extend(self.self_flow_module.projector.parameters())
 
         if optim_klass is MuonAdamAtan2:
             optim = MuonAdamAtan2(
@@ -991,27 +999,21 @@ class BehaviorCloneTrainer(Module):
         self.checkpoint_folder = Path(checkpoint_folder)
         self.checkpoint_folder.mkdir(exist_ok = True, parents = True)
 
-        self.ema_model = None
-
-        if self.use_ema and self.accelerator.is_main_process:
-            self.ema_model = EMA(
-                self.model,
-                beta = self.ema_decay
-            )
-
         # prepare with accelerator
 
         to_prepare = [self.model, self.train_dataloader, self.optim]
 
         if exists(self.self_flow_module):
-            to_prepare.append(self.self_flow_module)
+            to_prepare.append(self.self_flow_module.projector)
 
         self.model, self.train_dataloader, self.optim, *rest = self.accelerator.prepare(*to_prepare)
 
         if rest:
-            self.self_flow_module, = rest
+            self.self_flow_module.projector, = rest
 
-        if exists(self.ema_model):
+        if exists(self.self_flow_module):
+            self.self_flow_module.teacher_model.to(self.device)
+        elif exists(self.ema_model):
             self.ema_model.to(self.device)
 
     @property
@@ -1055,7 +1057,7 @@ class BehaviorCloneTrainer(Module):
         self.unwrap_model(self.model).load_state_dict(pkg.get('model', pkg), strict = False)
 
         # load ema model if active
-        if not self.is_main_process or not self.use_ema or not exists(self.ema_model):
+        if not exists(self.ema_model):
             return
 
         ema_model = self.ema_model.ema_model
@@ -1085,7 +1087,7 @@ class BehaviorCloneTrainer(Module):
         )
         torch.save(pkg, str(ckpt_path))
 
-        if self.use_ema:
+        if exists(self.ema_model):
             ema_ckpt_path = self.checkpoint_folder / f'dynamics-{self.step.item()}-ema.pt'
             ema_model = self.ema_model.ema_model
 
@@ -1226,28 +1228,22 @@ class BehaviorCloneTrainer(Module):
                     batch_data['video'] = aug_out.video
                     batch_data['aug_id'] = aug_out.aug_id
 
-                batch_data['return_intermediates'] = True
-
-                if self.self_flow:
-                    batch_data['seed'] = randint(0, int(1e7))
-
                 if 'terminated' in batch_data:
                     batch_data['terminals'] = batch_data.pop('terminated')
 
-                time = batch_data['video'].shape[2]
-
                 batch_data = filter_by_keys(batch_data, self.valid_model_kwargs)
-                loss, losses, intermediates = self.model(**batch_data, return_all_losses = True)
-
-                loss = loss / self.grad_accum_every
 
                 if self.self_flow:
-                    self_flow_loss = self.self_flow_module(self.ema_model.ema_model, intermediates, batch_data)
+                    loss, losses, self_flow_loss = self.self_flow_module(
+                        **batch_data,
+                        student_model = self.model,
+                        return_all_losses = True
+                    )
+                    total_self_flow_loss += (self_flow_loss.item() / self.grad_accum_every)
+                else:
+                    loss, losses = self.model(**batch_data, return_all_losses = True)
 
-                    self_flow_loss = self_flow_loss / self.grad_accum_every
-
-                    loss = loss + self_flow_loss * self.self_flow_loss_weight
-                    total_self_flow_loss += self_flow_loss.item()
+                loss = loss / self.grad_accum_every
 
                 self.accelerator.backward(loss)
 
@@ -1262,12 +1258,17 @@ class BehaviorCloneTrainer(Module):
                 total_continuous_action_loss += (losses.continuous_actions.sum().item() / self.grad_accum_every)
 
             if exists(self.max_grad_norm):
-                self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+                clip_params = list(self.model.parameters())
+
+                if exists(self.self_flow_module):
+                    clip_params.extend(self.self_flow_module.projector.parameters())
+
+                self.accelerator.clip_grad_norm_(clip_params, self.max_grad_norm)
 
             self.optim.step()
             self.optim.zero_grad()
 
-            if self.use_ema and self.is_main_process:
+            if exists(self.ema_model):
                 self.ema_model.update()
 
             log_dict = dict(

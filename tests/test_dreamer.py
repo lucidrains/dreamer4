@@ -3191,21 +3191,222 @@ def test_combine_experiences_with_different_lens():
         combine_experiences([make_exp(4), make_exp(4, rewards = None)])
 
 def test_self_flow():
-    from copy import deepcopy
-    from dreamer4.dreamer4 import DynamicsWorldModel, SelfFlow
+    from dreamer4 import DynamicsWorldModel, SelfFlow
 
-    model = DynamicsWorldModel(dim = 16, dim_latent = 8, num_latent_tokens = 2, num_spatial_tokens = 2, depth = 2, attn_heads = 2, attn_dim_head = 8, num_discrete_actions = 2)
-    teacher = deepcopy(model)
-    self_flow = SelfFlow(model, student_layer = 0, teacher_layer = 1)
+    model = DynamicsWorldModel(
+        dim = 16,
+        dim_latent = 8,
+        num_latent_tokens = 4,
+        num_spatial_tokens = 4,
+        depth = 4,
+        attn_heads = 2,
+        attn_dim_head = 8,
+        num_discrete_actions = 2
+    )
 
-    batch = dict(latents = torch.randn(2, 5, 2, 8), discrete_actions = torch.randint(0, 2, (2, 5, 1)))
-    loss, intermediates = model(**batch, return_intermediates = True)
+    self_flow = SelfFlow(model)
 
-    sf_loss = self_flow(teacher, intermediates, batch, lens = torch.tensor([3, 5]))
-    (loss + sf_loss).backward()
+    # no duplicate online_model keys in state_dict
 
+    assert not any('online_model' in k for k in self_flow.state_dict().keys())
+
+    self_flow.train()
+
+    batch = dict(
+        latents = torch.randn(2, 5, 4, 8),
+        discrete_actions = torch.randint(0, 2, (2, 5, 1)),
+        lens = torch.tensor([3, 5])
+    )
+
+    loss, breakdown = self_flow(**batch, return_loss_breakdown = True)
+    assert torch.allclose(loss, breakdown.model_loss + breakdown.repr_loss * self_flow.repr_loss_weight)
+
+    loss.backward()
+
+    assert any(exists(p.grad) for p in self_flow.projector.parameters())
     assert any(exists(p.grad) for p in self_flow.student_predict_head.parameters())
-    assert all(not exists(p.grad) for p in teacher.parameters())
+    assert all(not exists(p.grad) for p in self_flow.teacher_model.ema_model.parameters())
+    assert self_flow.model.training
+
+    self_flow.post_training_step_update()
+
+@param('depth,expected', [
+    (2, (0, 1)),
+    (6, (1, 3)),
+    (12, (3, 7)),
+    (28, (7, 19)),
+])
+def test_self_flow_default_align_layers_match_paper_ratios(depth, expected):
+    from dreamer4 import DynamicsWorldModel, SelfFlow
+
+    model = DynamicsWorldModel(
+        dim = 16,
+        dim_latent = 8,
+        num_latent_tokens = 2,
+        num_spatial_tokens = 2,
+        depth = depth,
+        attn_heads = 2,
+        attn_dim_head = 8
+    )
+
+    self_flow = SelfFlow(model)
+    assert (self_flow.student_align_layer, self_flow.teacher_align_layer) == expected
+
+def test_self_flow_align_layer_validation_and_logit_normal():
+    from dreamer4 import DynamicsWorldModel, SelfFlow, logit_normal_schedule
+
+    torch.manual_seed(0)
+    times = logit_normal_schedule((100_000,), loc = 0.0, scale = 1.0)
+
+    assert abs(times.mean().item() - 0.5) < 0.01
+    assert abs(times.std().item() - 0.208) < 0.01
+    assert logit_normal_schedule((100_000,), loc = 1.0, scale = 1.0).mean().item() < 0.35
+
+    model = DynamicsWorldModel(
+        dim = 16,
+        dim_latent = 8,
+        num_latent_tokens = 2,
+        num_spatial_tokens = 2,
+        depth = 6,
+        attn_heads = 2,
+        attn_dim_head = 8
+    )
+
+    self_flow = SelfFlow(
+        model,
+        student_align_layer = 0.2,
+        teacher_align_layer = 0.8,
+        schedule_fn = logit_normal_schedule
+    )
+
+    assert (self_flow.student_align_layer, self_flow.teacher_align_layer) == (0, 4)
+
+    loss = self_flow(latents = torch.randn(2, 3, 2, 8))
+    assert torch.isfinite(loss)
+
+    with pytest.raises(AssertionError):
+        SelfFlow(model, student_align_layer = 0.7, teacher_align_layer = 0.3)
+
+    with pytest.raises(AssertionError):
+        SelfFlow(model, student_align_layer = 0.0, teacher_align_layer = 0.7)
+
+    with pytest.raises(AssertionError):
+        SelfFlow(model, student_align_layer = 0.3, teacher_align_layer = 1.2)
+
+def test_self_flow_dual_timestep_invariants():
+    from dreamer4 import DynamicsWorldModel, SelfFlow
+
+    torch.manual_seed(0)
+
+    model = DynamicsWorldModel(
+        dim = 16,
+        dim_latent = 8,
+        num_latent_tokens = 8,
+        num_spatial_tokens = 8,
+        num_register_tokens = 6,
+        depth = 4,
+        attn_heads = 2,
+        attn_dim_head = 8,
+        prob_shortcut_train = 0.5,
+        use_loss_normalization = True
+    )
+
+    self_flow = SelfFlow(model, mask_ratio = 0.25, repr_loss_weight = 0.8)
+    ema_teacher = self_flow.teacher_model.ema_model
+
+    captured = {}
+    orig_student_forward = model.forward
+    orig_teacher_forward = ema_teacher.forward
+    orig_projector_forward = self_flow.projector.forward
+
+    def record_student(**kwargs):
+        captured.update(
+            student_levels = kwargs['signal_levels'].clone(),
+            student_noise = kwargs['noise'].clone()
+        )
+        return orig_student_forward(**kwargs)
+
+    def record_teacher(**kwargs):
+        captured.update(
+            teacher_levels = kwargs['signal_levels'].clone(),
+            teacher_noise = kwargs['noise'].clone(),
+            teacher_training = ema_teacher.training,
+            teacher_pred_only = kwargs.get('return_pred_only')
+        )
+        return orig_teacher_forward(**kwargs)
+
+    def record_projector(tokens):
+        captured['projector_shape'] = tuple(tokens.shape)
+        return orig_projector_forward(tokens)
+
+    model.forward = record_student
+    ema_teacher.forward = record_teacher
+    self_flow.projector.forward = record_projector
+
+    teacher_norm_before = ema_teacher.flow_loss_normalizer.exp_avg_sq.clone()
+    self_flow.train()
+    ema_teacher.train()
+
+    loss = self_flow(latents = torch.randn(4, 3, 8, 8))
+    loss.backward()
+
+    # student gets 4d per-token levels; teacher gets strictly cleaner 2d uniform levels
+
+    student_levels = captured['student_levels']
+    teacher_levels = captured['teacher_levels']
+    teacher_levels_expanded = rearrange(teacher_levels, 'b t -> b t 1 1')
+
+    assert student_levels.shape == (4, 3, 1, 8)
+    assert teacher_levels.shape == (4, 3)
+    assert (student_levels <= teacher_levels_expanded).all()
+    assert (student_levels < teacher_levels_expanded).any()
+
+    # shared base noise, eval-mode return_pred_only teacher, no loss normalizer mutation
+
+    assert torch.equal(captured['student_noise'], captured['teacher_noise'])
+    assert captured['teacher_training'] is False
+    assert captured['teacher_pred_only'] is True
+    assert torch.equal(ema_teacher.flow_loss_normalizer.exp_avg_sq, teacher_norm_before)
+
+    # only spatial flow tokens (8) are aligned, excluding flow_token, registers (6), and agent token (1)
+
+    assert captured['projector_shape'] == (4, 3, 8, 16)
+
+@param('pred_orig_latent', (True, False))
+@param('prob_shortcut_train', (0., 1.))
+@param('dim_proprio', (None, 4))
+@param('num_spatial_tokens', (4, 2))
+def test_self_flow_variants(pred_orig_latent, prob_shortcut_train, dim_proprio, num_spatial_tokens):
+    from dreamer4 import DynamicsWorldModel, SelfFlow
+
+    model = DynamicsWorldModel(
+        dim = 16,
+        dim_latent = 8,
+        dim_proprio = dim_proprio,
+        num_latent_tokens = 4,
+        num_spatial_tokens = num_spatial_tokens,
+        depth = 4,
+        attn_heads = 2,
+        attn_dim_head = 8,
+        pred_orig_latent = pred_orig_latent,
+        prob_shortcut_train = prob_shortcut_train
+    )
+
+    self_flow = SelfFlow(model, mask_ratio = 0.25, repr_loss_weight = 0.8)
+    kwargs = dict(latents = torch.randn(2, 3, 4, 8))
+
+    if exists(dim_proprio):
+        kwargs['proprio'] = torch.randn(2, 3, dim_proprio)
+
+    loss, breakdown = self_flow(**kwargs, return_loss_breakdown = True)
+    assert torch.isfinite(loss) and torch.isfinite(breakdown.repr_loss)
+    loss.backward()
+
+    # baseline mode (mask_ratio = 0, repr_loss_weight = 0) yields exact zero repr_loss
+
+    baseline = SelfFlow(model, mask_ratio = 0.0, repr_loss_weight = 0.0)
+    _, baseline_breakdown = baseline(**kwargs, return_loss_breakdown = True)
+    assert baseline_breakdown.repr_loss.item() == 0.
 
 def test_actor_spr_and_tokenizer_parameters():
     from dreamer4.dreamer4 import DynamicsWorldModel, StateTokenizer

@@ -3,6 +3,8 @@ from dreamer4.dreamer4 import (
     StateTokenizer,
     DynamicsWorldModel,
     AxialSpaceTimeTransformer,
+    SelfFlow,
+    logit_normal_schedule,
     register_activation,
     register_reward_encoder
 )

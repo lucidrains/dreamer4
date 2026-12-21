@@ -52,8 +52,11 @@ from memmap_replay_buffer import ReplayBuffer
 
 from hl_gauss_pytorch import HLGaussLoss
 
+from ema_pytorch import EMA
+
 import einx
 from torch_einops_utils import (
+    clamp,
     maybe,
     temp_eval,
     align_dims_left,
@@ -146,7 +149,9 @@ AttentionIntermediates = namedtuple('AttentionIntermediates', ('next_kv_cache', 
 
 TransformerIntermediates = namedtuple('TransformerIntermediates', ('next_kv_cache', 'normed_time_inputs', 'normed_space_inputs', 'next_rnn_hiddens', 'layer_hiddens', 'token_count', 'next_spatial_module_caches', 'h_net_loss', 'next_h_net_cache'), defaults=(None, None, None, None, None, 0, None, 0., None))
 
-DynamicsIntermediates = namedtuple('DynamicsIntermediates', ('main', 'actor', 'critic', 'spatial', 'action', 'pre_encoded_spatial', 'pre_encoded_action'), defaults=(None, None, None, None, None, None, None))
+DynamicsIntermediates = namedtuple('DynamicsIntermediates', ('main', 'actor', 'critic', 'spatial', 'action', 'pre_encoded_spatial', 'pre_encoded_action', 'packed_tokens_shape'), defaults=(None, None, None, None, None, None, None, None))
+
+SelfFlowLossBreakdown = namedtuple('SelfFlowLossBreakdown', ('total', 'model_loss', 'repr_loss'))
 
 Predictions = namedtuple('Predictions', ['flow', 'proprioception', 'state'])
 
@@ -590,43 +595,44 @@ class FracGradient(Module):
     def forward(self, x):
         return frac_gradient(x, self.frac)
 
-def with_seed(seed):
-    def decorator(fn):
+@contextmanager
+def maybe_seed(seed):
+    if not exists(seed):
+        yield
+        return
 
-        # if no seed, just return the function
+    has_cuda = torch.cuda.is_available()
+    has_mps = torch.backends.mps.is_available() and hasattr(torch.mps, 'get_rng_state')
 
-        if not exists(seed):
-            return fn
+    orig_torch_state = torch.get_rng_state()
+    orig_cuda_states = torch.cuda.get_rng_state_all() if has_cuda else None
+    orig_mps_state = torch.mps.get_rng_state() if has_mps else None
 
-        @wraps(fn)
-        def inner(*args, **kwargs):
+    torch.manual_seed(seed)
 
-            has_cuda = torch.cuda.is_available()
+    if has_cuda:
+        torch.cuda.manual_seed_all(seed)
 
-            orig_torch_state = torch.get_rng_state()
+    try:
+        yield
+    finally:
+        torch.set_rng_state(orig_torch_state)
 
-            orig_cuda_states = None
-            if has_cuda:
-                orig_cuda_states = torch.cuda.get_rng_state_all()
+        if has_cuda and exists(orig_cuda_states):
+            torch.cuda.set_rng_state_all(orig_cuda_states)
 
-            torch.manual_seed(seed)
+        if has_mps and exists(orig_mps_state):
+            torch.mps.set_rng_state(orig_mps_state)
 
-            if has_cuda:
-                torch.cuda.manual_seed_all(seed)
+def maybe_seeded(fn):
+    @wraps(fn)
+    def inner(*args, **kwargs):
+        with maybe_seed(kwargs.get('seed')):
+            return fn(*args, **kwargs)
+    return inner
 
-            try:
-                out = fn(*args, **kwargs)
-
-            finally:
-                torch.set_rng_state(orig_torch_state)
-
-                if has_cuda and orig_cuda_states:
-                    torch.cuda.set_rng_state_all(orig_cuda_states)
-
-            return out
-        return inner
-
-    return decorator
+def omit_keys(d: dict, keys: set | frozenset | tuple) -> dict:
+    return {k: v for k, v in d.items() if k not in keys}
 
 def is_empty(t):
     if is_tensor(t):
@@ -2080,7 +2086,9 @@ def get_attend_fn(
         block_mask = create_block_mask(block_mask_fn, B = None, H = None, Q_LEN = seq_len, KV_LEN = k_seq_len)
 
         score_mod = score_mod_softclamp(softclamp_value)
-        attend_fn = partial(flex_attention, block_mask = block_mask, score_mod = score_mod, enable_gqa = True)
+
+        def attend_fn(q, k, v, causal = False):
+            return flex_attention(q, k, v, block_mask = block_mask, score_mod = score_mod, enable_gqa = True)
     else:
         # naive pathway
 
@@ -5370,59 +5378,318 @@ class AudioTokenizer(SpaceTimeTokenizer):
     def forward(self, audio, *args, **kwargs):
         return super().forward(self._audio_to_freq_time(audio), *args, **kwargs)
 
-# self-flow distillation - Chefer et al. https://arxiv.org/abs/2603.06507
+# self-flow distillation - Chefer et al. from Black Forest Labs
+# https://bfl.ai/research/self-flow | https://arxiv.org/abs/2603.06507
+
+SELF_FLOW_OMIT_MODEL_KWARGS = frozenset((
+    'signal_levels',
+    'proprio_signal_levels',
+    'return_pred_only',
+    'latent_is_noised',
+    'compute_shortcut',
+    'seed'
+))
+
+SELF_FLOW_OMIT_TEACHER_KWARGS = frozenset((
+    'time_modifier_fn',
+    'update_loss_ema',
+    'add_autoregressive_action_loss',
+    'return_tem_preds'
+))
+
+def logit_normal_schedule(shape, device = None, loc = 0.0, scale = 1.0):
+    normal = torch.randn(shape, device = device)
+    return 1. - torch.sigmoid(normal * scale + loc) # sticking with 0 -> 1 convention of noise to data
+
+def resolve_align_layers(
+    depth: int,
+    student: float | int,
+    teacher: float | int
+) -> tuple[int, int]:
+    assert depth >= 2, 'model depth must be at least 2'
+
+    def to_index(layer):
+        if isinstance(layer, float):
+            assert 0. < layer <= 1., f'float align layer ratio {layer} must be in (0, 1]'
+            return clamp(round(layer * depth) - 1, 0, depth - 1)
+
+        return layer if layer >= 0 else (depth + layer)
+
+    student_idx, teacher_idx = to_index(student), to_index(teacher)
+
+    if isinstance(student, float) and isinstance(teacher, float):
+        assert student < teacher, 'align layer ratios must satisfy 0 < student < teacher <= 1'
+        student_idx = min(student_idx, depth - 2)
+        teacher_idx = max(teacher_idx, student_idx + 1)
+
+    assert 0 <= student_idx < teacher_idx < depth, f'invalid align layers ({student}, {teacher}) for depth {depth}'
+    return student_idx, teacher_idx
+
+def extract_flow_tokens(hidden, packed_tokens_shape):
+    if not exists(packed_tokens_shape):
+        return hidden
+
+    _, space_tokens, proprio_token, *_ = unpack(hidden, packed_tokens_shape, 'b t * d')
+
+    if proprio_token.ndim == 3:
+        proprio_token = rearrange(proprio_token, 'b t d -> b t 1 d')
+        return cat((space_tokens, proprio_token), dim = -2)
+
+    return space_tokens
 
 class SelfFlow(Module):
+    """
+    Chefer et al. from Black Forest Labs
+    https://bfl.ai/research/self-flow
+    """
+
     def __init__(
         self,
-        model,
-        student_layer = -3,
-        teacher_layer = -1,
-        teacher_time_modifier_fn: Callable | None = None
+        model: DynamicsWorldModel,
+        teacher_model: Module | None = None,
+        repr_loss_fn: Callable = cosine_distance,
+        repr_loss_weight: float = 0.8,
+        mask_ratio: float = 0.25,
+        student_align_layer: float | int = 0.3,
+        teacher_align_layer: float | int = 0.7,
+        student_layer: float | int | None = None,
+        teacher_layer: float | int | None = None,
+        schedule_fn: Callable | None = None,
+        teacher_time_modifier_fn: Callable | None = None,
+        ema_kwargs: dict = dict()
     ):
         super().__init__()
-        depth = model.depth
+        assert isinstance(model, DynamicsWorldModel), 'SelfFlow must receive a DynamicsWorldModel instance'
+        self.model = model
 
-        to_pos = lambda l: l if l >= 0 else (depth + l)
+        if not exists(teacher_model):
+            ema_kwargs = dict(
+                beta = 0.999,
+                update_every = 1,
+                include_online_model = False
+            ) | ema_kwargs
 
-        student_layer_pos = to_pos(student_layer)
-        teacher_layer_pos = to_pos(teacher_layer)
+            teacher_model = EMA(model, **ema_kwargs)
 
-        assert 0 <= student_layer_pos < depth, f'student layer {student_layer} out of range for depth {depth}'
-        assert 0 <= teacher_layer_pos < depth, f'teacher layer {teacher_layer} out of range for depth {depth}'
-        assert student_layer_pos < teacher_layer_pos, f'student layer must be shallower than teacher layer'
+        self.teacher_model = teacher_model
+        assert isinstance(self.teacher_model, (EMA, DynamicsWorldModel)), 'teacher model must be an instance of EMA or DynamicsWorldModel'
 
-        self.student_layer = student_layer
-        self.teacher_layer = teacher_layer
+        assert 0. <= mask_ratio <= 1.
+        self.mask_ratio = mask_ratio
 
+        self.schedule_fn = schedule_fn
         self.teacher_time_modifier_fn = teacher_time_modifier_fn
 
-        self.student_predict_head = FeedForward(dim = model.dim)
+        self.student_align_layer, self.teacher_align_layer = resolve_align_layers(
+            model.depth,
+            default(student_layer, student_align_layer),
+            default(teacher_layer, teacher_align_layer)
+        )
+
+        # prediction head for representation alignment
+
+        dim = model.dim
+        self.projector = nn.Sequential(
+            RMSNorm(dim),
+            Linear(dim, dim * 4),
+            nn.GELU(),
+            Linear(dim * 4, dim)
+        )
+
+        self.has_repr_loss = repr_loss_weight > 0.
+        self.repr_loss_fn = repr_loss_fn
+        self.repr_loss_weight = repr_loss_weight
+
+    @property
+    def student_layer(self):
+        return self.student_align_layer
+
+    @property
+    def teacher_layer(self):
+        return self.teacher_align_layer
+
+    @property
+    def student_predict_head(self):
+        return self.projector
+
+    def parameters(self, recurse = True):
+        if not recurse:
+            return []
+
+        return [
+            *self.model.parameters(),
+            *self.projector.parameters()
+        ]
+
+    def post_training_step_update(self):
+        if isinstance(self.teacher_model, EMA):
+            self.teacher_model.update()
 
     def forward(
         self,
-        ema_teacher_model,
-        student_intermediates,
-        batch_kwargs: dict,
+        *,
+        video = None,
+        audio = None,
+        state = None,
+        latents = None,
+        noise = None,
+        proprio = None,
+        proprio_noise = None,
         lens = None,
-        mask = None
+        mask = None,
+        latent_has_view_dim = False,
+        step_sizes = None,
+        step_sizes_log2 = None,
+        return_loss_breakdown = False,
+        return_all_losses = False,
+        return_intermediates = False,
+        student_model = None,
+        teacher_model = None,
+        **kwargs
     ):
-        teacher_batch_kwargs = dict(batch_kwargs, return_intermediates = True)
+        # encode modalities once so student and teacher share exact clean latents
 
-        if exists(self.teacher_time_modifier_fn):
-            teacher_batch_kwargs['time_modifier_fn'] = self.teacher_time_modifier_fn
+        latents = self.model.encode_modalities_to_latents(
+            video = video,
+            audio = audio,
+            state = state,
+            latents = latents,
+            latent_has_view_dim = latent_has_view_dim
+        )
 
-        with torch.no_grad():
-            *_, teacher_intermediates = ema_teacher_model(**teacher_batch_kwargs)
+        batch, time, num_views, num_latent_tokens, _ = latents.shape
+        device = latents.device
 
-        student_hidden = student_intermediates.main.layer_hiddens[self.student_layer]
-        teacher_hidden = teacher_intermediates.main.layer_hiddens[self.teacher_layer]
+        # shortcut step size
 
-        if exists(lens) and not exists(mask):
-            mask = lens_to_mask(lens, size(student_hidden, 'b [t] ...'))
+        step_sizes_log2 = self.model.resolve_step_sizes_log2(
+            batch,
+            step_sizes = step_sizes,
+            step_sizes_log2 = step_sizes_log2,
+            device = device
+        )
 
-        pred = self.student_predict_head(student_hidden)
-        return cosine_distance(pred, teacher_hidden, mask = mask)
+        if not exists(step_sizes_log2):
+            step_sizes_log2, _ = self.model.sample_step_sizes_log2(batch, device = device)
+
+        # dual-timestep scheduling (eq. 4 & 5) adapted for 0 = noise, 1 = data
+
+        sample_levels = partial(
+            self.model.sample_signal_levels,
+            (batch, time),
+            step_sizes_log2,
+            schedule_fn = self.schedule_fn,
+            device = device
+        )
+
+        teacher_levels = sample_levels()
+        student_levels = sample_levels()
+
+        # t = 1 (max_steps - 1) is clean data and t = 0 is noise (inverted from paper)
+        # so torch.maximum selects the cleaner timestep for the teacher
+
+        clean_teacher_levels = torch.maximum(teacher_levels, student_levels)
+
+        dual_mask = rand((batch, time, num_views, num_latent_tokens), device = device) < self.mask_ratio
+        dual_student_levels = einx.where('b t v n, b t, b t -> b t v n', dual_mask, student_levels, teacher_levels)
+
+        # shared base noise
+
+        noise = default(noise, randn_like(latents))
+
+        proprio_student_levels = None
+
+        if self.model.has_proprio:
+            assert exists(proprio), 'proprio must be passed in if `dim_proprio` is set'
+            proprio_noise = default(proprio_noise, randn_like(proprio))
+
+            proprio_mask = rand((batch, time), device = device) < self.mask_ratio
+            proprio_student_levels = torch.where(proprio_mask, student_levels, teacher_levels)
+
+        shared_kwargs = dict(
+            latent_has_view_dim = True,
+            noise = noise,
+            proprio_noise = proprio_noise,
+            step_sizes_log2 = step_sizes_log2,
+            lens = lens,
+            return_intermediates = True
+        )
+
+        # student forward pass on heterogeneously noised tokens
+
+        student = default(student_model, self.model)
+        model_kwargs = omit_keys(kwargs, SELF_FLOW_OMIT_MODEL_KWARGS)
+
+        student_loss, student_losses, student_intermediates = student(
+            latents = latents,
+            proprio = proprio,
+            signal_levels = dual_student_levels,
+            proprio_signal_levels = proprio_student_levels,
+            compute_shortcut = True,
+            return_all_losses = True,
+            **shared_kwargs,
+            **model_kwargs
+        )
+
+        # representation alignment loss
+
+        repr_loss = latents.new_zeros(())
+
+        if self.has_repr_loss:
+            teacher = default(teacher_model, self.teacher_model)
+
+            if isinstance(teacher, EMA):
+                if not exists(teacher.ema_model):
+                    teacher.init_ema()
+
+                teacher = teacher.ema_model
+
+            teacher_kwargs = omit_keys(model_kwargs, SELF_FLOW_OMIT_TEACHER_KWARGS)
+
+            if exists(self.teacher_time_modifier_fn):
+                teacher_kwargs['time_modifier_fn'] = self.teacher_time_modifier_fn
+
+            with torch.no_grad(), temp_eval(teacher):
+                _, (_, teacher_intermediates) = teacher(
+                    latents = latents.detach(),
+                    proprio = maybe(detach)(proprio),
+                    signal_levels = clean_teacher_levels,
+                    return_pred_only = True,
+                    **shared_kwargs,
+                    **teacher_kwargs
+                )
+
+            student_hidden = student_intermediates.main.layer_hiddens[self.student_align_layer]
+            teacher_hidden = teacher_intermediates.main.layer_hiddens[self.teacher_align_layer]
+
+            student_hidden = extract_flow_tokens(student_hidden, student_intermediates.packed_tokens_shape)
+            teacher_hidden = extract_flow_tokens(teacher_hidden, teacher_intermediates.packed_tokens_shape)
+
+            if exists(lens) and not exists(mask):
+                mask = lens_to_mask(lens, size(student_hidden, 'b [t] ...'))
+
+            student_pred_teacher = self.projector(student_hidden)
+
+            repr_loss_kwargs = dict(mask = mask) if exists(mask) else dict()
+            repr_loss = self.repr_loss_fn(student_pred_teacher, teacher_hidden, **repr_loss_kwargs)
+
+        total_loss = student_loss + repr_loss * self.repr_loss_weight
+
+        if not (return_loss_breakdown or return_all_losses or return_intermediates):
+            return total_loss
+
+        ret = (total_loss,)
+
+        if return_loss_breakdown:
+            ret = (*ret, SelfFlowLossBreakdown(total_loss, student_loss, repr_loss))
+
+        if return_all_losses:
+            ret = (*ret, student_losses, repr_loss)
+
+        if return_intermediates:
+            ret = (*ret, student_intermediates)
+
+        return ret
 
 # dynamics model, axial space-time transformer
 
@@ -5610,6 +5877,7 @@ class DynamicsWorldModel(Module):
         self.latent_shape = (num_latent_tokens, dim_latent)
 
         is_same_len = num_spatial_tokens == num_latent_tokens
+        self.is_same_spatial_len = is_same_len
 
         assert not identity_latents_to_spatial or dim == dim_latent, 'identity_latents_to_spatial requires dim == dim_latent'
 
@@ -5639,6 +5907,8 @@ class DynamicsWorldModel(Module):
 
         if self.video_has_multi_view:
             self.view_emb = EmbeddingSmallInit((num_video_views, dim,))
+
+        self.spatial_pos_emb = EmbeddingSmallInit((num_spatial_tokens, dim,)) if (is_same_len and num_spatial_tokens > 1) else None
 
         # proprioception
 
@@ -5692,6 +5962,15 @@ class DynamicsWorldModel(Module):
 
         self.signal_levels_embed = nn.Embedding(max_steps, dim_half)
         self.step_size_embed = nn.Embedding(self.num_step_sizes_log2, dim_half) # power of 2, so 1/1, 1/2, 1/4, 1/8 ... 1/Kmax
+
+        if self.is_same_spatial_len:
+            self.to_token_signal_embed = LinearNoBias(dim_half, dim)
+        else:
+            self.to_latent_signal_embed = LinearNoBias(dim_half, dim_latent)
+            self.to_pred_signal_embed = LinearNoBias(dim_half, dim)
+
+        if self.has_proprio:
+            self.to_proprio_signal_embed = LinearNoBias(dim_half, dim)
 
         self.prob_shortcut_train = default(prob_shortcut_train, 1. - self.num_step_sizes_log2 ** -1.)
 
@@ -6365,12 +6644,97 @@ class DynamicsWorldModel(Module):
         align_dims_left_to = None
     ):
         times = signal_levels.float() / self.max_steps
+        return align_dims_left((times, align_dims_left_to))[0] if exists(align_dims_left_to) else times
 
-        if not exists(align_dims_left_to):
-            return times
+    def get_signal_level_from_times(self, times):
+        return (times * self.max_steps).long().clamp(0, self.max_steps - 1)
 
-        aligned_times, _ = align_dims_left((times, align_dims_left_to))
-        return aligned_times
+    def conform_signal_levels(
+        self,
+        signal_levels,
+        batch: int,
+        time: int,
+        *,
+        allow_per_token: bool = False,
+        device = None
+    ):
+        if not exists(signal_levels):
+            return None
+
+        signal_levels = cast_to_tensor(signal_levels, default(device, self.device), dtype = torch.long)
+
+        if signal_levels.ndim == 0:
+            signal_levels = repeat(signal_levels, '-> b', b = batch)
+
+        if signal_levels.ndim == 1:
+            signal_levels = repeat(signal_levels, 'b -> b t', t = time)
+
+        if allow_per_token and signal_levels.ndim == 3 and not self.video_has_multi_view:
+            signal_levels = rearrange(signal_levels, 'b t n -> b t 1 n')
+
+        valid_shapes = ((batch, time),)
+
+        if allow_per_token:
+            valid_shapes = (*valid_shapes, (batch, time, self.num_video_views, self.num_latent_tokens))
+
+        assert signal_levels.shape in valid_shapes, f'signal_levels shape {signal_levels.shape} must be one of {valid_shapes}'
+
+        return signal_levels
+
+    def resolve_step_sizes_log2(
+        self,
+        batch: int,
+        *,
+        step_sizes = None,
+        step_sizes_log2 = None,
+        device = None
+    ):
+        assert not (exists(step_sizes) and exists(step_sizes_log2))
+        device = default(device, self.device)
+
+        def to_batch(t):
+            t = cast_to_tensor(t, device)
+            return repeat(t, '-> b', b = batch) if t.ndim == 0 else t
+
+        if exists(step_sizes):
+            step_sizes_log2_float = torch.log2(to_batch(step_sizes).float())
+            step_sizes_log2 = step_sizes_log2_float.long()
+            assert (step_sizes_log2 == step_sizes_log2_float).all(), '`step_sizes` must be powers of 2'
+
+        if not exists(step_sizes_log2):
+            return None
+
+        step_sizes_log2 = to_batch(step_sizes_log2).long()
+        return zeros_like(step_sizes_log2) if self.prob_shortcut_train == 0. else step_sizes_log2
+
+    def sample_step_sizes_log2(self, batch: int, device = None):
+        device = default(device, self.device)
+        shortcut_train = sample_prob(self.prob_shortcut_train)
+
+        if shortcut_train:
+            step_sizes_log2 = randint(1, self.num_step_sizes_log2, (batch,), device = device)
+        else:
+            step_sizes_log2 = zeros((batch,), device = device, dtype = torch.long)
+
+        return step_sizes_log2, shortcut_train
+
+    def sample_signal_levels(
+        self,
+        shape: tuple[int, ...],
+        step_sizes_log2: Tensor,
+        *,
+        schedule_fn: Callable | None = None,
+        device = None
+    ):
+        device = default(device, self.device)
+
+        if exists(schedule_fn):
+            levels = self.get_signal_level_from_times(schedule_fn(shape, device = device))
+        else:
+            levels = randint(0, self.max_steps, shape, device = device)
+
+        step_grid = align_dims_left((2 ** step_sizes_log2, levels))[0]
+        return (levels // step_grid) * step_grid
 
     # evolutionary policy optimization - https://web3.arxiv.org/abs/2503.19037
 
@@ -8173,6 +8537,7 @@ class DynamicsWorldModel(Module):
     def curiosity_plan(self, latents: Tensor, **kwargs):
         return plan_curiosity_actions(self, latents, **kwargs)
 
+    @maybe_seeded
     def forward(
         self,
         *,
@@ -8183,9 +8548,13 @@ class DynamicsWorldModel(Module):
         aug_id = None,                   # (b)
         cfg_dropout_aug = None,
         lens = None,                     # (b)
-        signal_levels = None,            # () | (b) | (b t)
+        signal_levels = None,            # () | (b) | (b t) | (b t n) | (b t v n)
         step_sizes = None,               # () | (b)
         step_sizes_log2 = None,          # () | (b)
+        noise = None,                    # optional explicit latent noise matching (b t v n d)
+        proprio_noise = None,            # optional explicit proprio noise matching (b t dp)
+        proprio_signal_levels = None,    # optional explicit proprio signal levels (b t)
+        compute_shortcut: bool | None = None,
         latent_gene_ids = None,          # (b)
         tasks = None,                    # (b)
         rewards = None,                  # (b t) | (b t-1) during generation
@@ -8258,98 +8627,44 @@ class DynamicsWorldModel(Module):
 
         # signal and step size related input conforming
 
-        if exists(signal_levels):
-            if isinstance(signal_levels, int):
-                signal_levels = tensor(signal_levels, device = self.device)
-
-            if signal_levels.ndim == 0:
-                signal_levels = repeat(signal_levels, '-> b', b = batch)
-
-            if signal_levels.ndim == 1:
-                signal_levels = repeat(signal_levels, 'b -> b t', t = time)
-
-        if exists(step_sizes):
-            if isinstance(step_sizes, int):
-                step_sizes = tensor(step_sizes, device = self.device)
-
-            if step_sizes.ndim == 0:
-                step_sizes = repeat(step_sizes, '-> b', b = batch)
-
-        if exists(step_sizes_log2):
-            if isinstance(step_sizes_log2, int):
-                step_sizes_log2 = tensor(step_sizes_log2, device = self.device)
-
-            if step_sizes_log2.ndim == 0:
-                step_sizes_log2 = repeat(step_sizes_log2, '-> b', b = batch)
-
-        # handle step sizes -> step size log2
-
-        assert not (exists(step_sizes) and exists(step_sizes_log2))
-
-        if exists(step_sizes):
-            step_sizes_log2_maybe_float = torch.log2(step_sizes)
-            step_sizes_log2 = step_sizes_log2_maybe_float.long()
-
-            assert (step_sizes_log2 == step_sizes_log2_maybe_float).all(), f'`step_sizes` must be powers of 2'
-
-        if self.prob_shortcut_train == 0. and exists(step_sizes_log2):
-            step_sizes_log2 = zeros_like(step_sizes_log2)
+        signal_levels = self.conform_signal_levels(signal_levels, batch, time, allow_per_token = True, device = device)
+        proprio_signal_levels = self.conform_signal_levels(proprio_signal_levels, batch, time, device = device)
+        step_sizes_log2 = self.resolve_step_sizes_log2(batch, step_sizes = step_sizes, step_sizes_log2 = step_sizes_log2, device = device)
 
         # flow related
 
         assert not (exists(signal_levels) ^ exists(step_sizes_log2))
 
         is_inference = exists(signal_levels)
-
         return_pred_only = return_pred_only or latent_is_noised
-
-        # seeded stochastic helpers
-
-        _sample_prob = with_seed(seed)(sample_prob)
-        _randint = with_seed(seed)(randint)
-        _randn_like = with_seed(seed)(randn_like)
+        shortcut_train = False
 
         # if neither signal levels or step sizes passed in, assume training
-        # generate them randomly for training
 
         if not is_inference:
+            step_sizes_log2, shortcut_train = self.sample_step_sizes_log2(batch, device = device)
+            signal_levels = self.sample_signal_levels((batch, time), step_sizes_log2, device = device)
 
-            shortcut_train = _sample_prob(self.prob_shortcut_train)
+        # times is from 0 to 1 (0 = noise, 1 = data)
 
-            if shortcut_train:
+        def apply_time_modifier(sig_levels):
+            t = self.get_times_from_signal_level(sig_levels)
 
-                # now we follow eq (4)
+            if not exists(time_modifier_fn):
+                return sig_levels, t
 
-                step_sizes_log2 = _randint(1, self.num_step_sizes_log2, (batch,), device = device)
-                num_step_sizes = 2 ** step_sizes_log2
+            t = time_modifier_fn(t).clamp(0., 1.)
+            return self.get_signal_level_from_times(t), t
 
-                signal_levels = _randint(0, self.max_steps, (batch, time), device = device) // num_step_sizes[:, None] * num_step_sizes[:, None] # times are discretized to step sizes
-            else:
-                step_sizes_log2 = zeros((batch,), device = device).long() # zero because zero is equivalent to step size of 1
-                signal_levels = _randint(0, self.max_steps, (batch, time), device = device)
+        def maybe_noise(x, t, eps):
+            if latent_is_noised:
+                return x, eps
 
-        # times is from 0 to 1
+            eps = default(eps, randn_like(x))
+            return eps.lerp(x, align_dims_left((t, x))[0]), eps
 
-        times = self.get_times_from_signal_level(signal_levels)
-
-        if exists(time_modifier_fn):
-            times = time_modifier_fn(times).clamp(0., 1.)
-
-            # update signal levels for the embeddings so it reflects the modified noise level
-            signal_levels = (times * self.max_steps).long().clamp(0, self.max_steps - 1)
-
-        if not latent_is_noised:
-            # get the noise
-
-            noise = _randn_like(latents)
-            aligned_times, _ = align_dims_left((times, latents))
-
-            # noise from 0 as noise to 1 as data
-
-            noised_latents = noise.lerp(latents, aligned_times)
-
-        else:
-            noised_latents = latents
+        signal_levels, times = apply_time_modifier(signal_levels)
+        noised_latents, noise = maybe_noise(latents, times, noise)
 
         # reinforcement learning related
 
@@ -8390,7 +8705,7 @@ class DynamicsWorldModel(Module):
 
             if (
                 self.add_reward_embed_to_agent_token and
-                (not self.training or not _sample_prob(self.add_reward_embed_dropout)) # a bit of noise goes a long way
+                (not self.training or not sample_prob(self.add_reward_embed_dropout)) # a bit of noise goes a long way
             ):
                 assert self.num_agents == 1
 
@@ -8411,20 +8726,17 @@ class DynamicsWorldModel(Module):
 
         noised_proprio = None
 
+        def frame_signal_levels(levels):
+            return levels[:, :, 0, 0] if levels.ndim == 4 else levels
+
         if self.has_proprio:
-
-            if not latent_is_noised:
-                # get the noise
-
-                proprio_noise = _randn_like(proprio)
-                aligned_times, _ = align_dims_left((times, proprio))
-
-                # noise from 0 as noise to 1 as data
-
-                noised_proprio = proprio_noise.lerp(proprio, aligned_times)
-
+            if exists(proprio_signal_levels):
+                proprio_signal_levels, proprio_times = apply_time_modifier(proprio_signal_levels)
             else:
-                noised_proprio = proprio
+                proprio_signal_levels = frame_signal_levels(signal_levels)
+                proprio_times = frame_signal_levels(times)
+
+            noised_proprio, proprio_noise = maybe_noise(proprio, proprio_times, proprio_noise)
 
         # maybe state prediction token
 
@@ -8510,16 +8822,47 @@ class DynamicsWorldModel(Module):
 
         # main function, needs to be defined as such for shortcut training - additional calls for consistency loss
 
-        def get_prediction(noised_latents, noised_proprio, signal_levels, step_sizes_log2, state_pred_token, action_tokens, reward_tokens, agent_tokens, time_cache = None, return_agent_tokens = False, return_time_cache = False, return_intermediates = False, maybe_aug_token = maybe_aug_token):
+        def get_prediction(
+            noised_latents,
+            noised_proprio,
+            signal_levels,
+            step_sizes_log2,
+            state_pred_token,
+            action_tokens,
+            reward_tokens,
+            agent_tokens,
+            proprio_signal_levels = None,
+            time_cache = None,
+            return_intermediates = False,
+            maybe_aug_token = maybe_aug_token
+        ):
 
             if not self.has_aug_conditioning:
                 maybe_aug_token = agent_tokens[:, :, 0:0]
 
-            # latents to spatial tokens
+            # per-token and per-frame signal + step size embeds for diffusion forcing, shortcut, and dual-timestep self-flow
 
-            space_tokens = self.latents_to_spatial_tokens(noised_latents)
+            if signal_levels.ndim == 2:
+                signal_embed = self.signal_levels_embed(signal_levels)
+                token_signal_embed = repeat(signal_embed, 'b t d -> b t v n d', v = self.num_video_views, n = self.num_latent_tokens)
+            else:
+                token_signal_embed = self.signal_levels_embed(signal_levels)
+                signal_embed = reduce(token_signal_embed, 'b t v n d -> b t d', 'mean')
 
-            # maybe add view embedding
+            step_size_embed = repeat(self.step_size_embed(step_sizes_log2), 'b ... -> b t ...', t = time)
+            flow_token = cat((signal_embed, step_size_embed), dim = -1)
+
+            # latents to spatial tokens with per-token signal conditioning
+
+            if self.is_same_spatial_len:
+                space_tokens = self.latents_to_spatial_tokens(noised_latents) + self.to_token_signal_embed(token_signal_embed)
+            else:
+                space_tokens = self.latents_to_spatial_tokens(noised_latents + self.to_latent_signal_embed(token_signal_embed))
+
+            # maybe add spatial slot and view embeddings
+
+            if exists(self.spatial_pos_emb):
+                space_tokens = add('b t v n d, n d', space_tokens, self.spatial_pos_emb)
 
             if self.video_has_multi_view:
                 space_tokens = add('b t v ... d, v d', space_tokens, self.view_emb)
@@ -8536,19 +8879,11 @@ class DynamicsWorldModel(Module):
             # maybe proprio
 
             if exists(noised_proprio):
-                proprio_token = self.to_proprio_token(noised_proprio)
+                proprio_sig = default(proprio_signal_levels, frame_signal_levels(signal_levels))
+                proprio_sig_embed = self.to_proprio_signal_embed(self.signal_levels_embed(proprio_sig))
+                proprio_token = self.to_proprio_token(noised_proprio) + proprio_sig_embed
             else:
                 proprio_token = registers[:, :, 0:0]
-
-            # determine signal + step size embed for their diffusion forcing + shortcut
-
-            signal_embed = self.signal_levels_embed(signal_levels)
-
-            step_size_embed = self.step_size_embed(step_sizes_log2)
-            step_size_embed = repeat(step_size_embed, 'b ... -> b t ...', t = time)
-
-            flow_token = cat((signal_embed, step_size_embed), dim = -1)
-            flow_token = rearrange(flow_token, 'b t d -> b t d')
 
             # handle caching
 
@@ -8600,7 +8935,11 @@ class DynamicsWorldModel(Module):
 
             space_tokens = inverse_pack_space_per_latent(space_tokens)
 
-            pred = self.to_latent_pred(space_tokens)
+            if self.is_same_spatial_len:
+                pred = self.to_latent_pred(space_tokens)
+            else:
+                norm, pool, to_pred = self.to_latent_pred
+                pred = to_pred(pool(norm(space_tokens)) + self.to_pred_signal_embed(token_signal_embed))
 
             # maybe proprio
 
@@ -8620,25 +8959,35 @@ class DynamicsWorldModel(Module):
 
             predictions = Predictions(pred, pred_proprio, pred_state)
 
-            embeds = Embeds(agent_tokens, state_pred_token, actor_agent_tokens, critic_agent_tokens)
-
-            if not return_agent_tokens:
+            if not return_intermediates:
                 return predictions
 
-            if not return_time_cache:
-                return predictions, embeds
+            embeds = Embeds(agent_tokens, state_pred_token, actor_agent_tokens, critic_agent_tokens)
+            dynamics_intermediates = DynamicsIntermediates(intermediates, actor_intermediates, critic_intermediates, spatial_intermediates, action_intermediates, space_tokens, action_tokens, packed_tokens_shape)
 
-            dynamics_intermediates = DynamicsIntermediates(intermediates, actor_intermediates, critic_intermediates, spatial_intermediates, action_intermediates, space_tokens, action_tokens)
-
-            return predictions, (embeds, dynamics_intermediates, packed_tokens_shape)
+            return predictions, (embeds, dynamics_intermediates)
 
         # curry into get_prediction what does not change during first call as well as the shortcut ones
 
-        _get_prediction = partial(get_prediction, state_pred_token = state_pred_token, action_tokens = action_tokens, reward_tokens = reward_tokens, agent_tokens = agent_tokens, time_cache = time_cache)
+        _get_prediction = partial(
+            get_prediction,
+            state_pred_token = state_pred_token,
+            action_tokens = action_tokens,
+            reward_tokens = reward_tokens,
+            agent_tokens = agent_tokens,
+            time_cache = time_cache
+        )
 
         # forward the network
 
-        pred, (embeds, intermediates, packed_tokens_shape) = _get_prediction(noised_latents, noised_proprio, signal_levels, step_sizes_log2, return_agent_tokens = True, return_time_cache = True, return_intermediates = return_intermediates)
+        pred, (embeds, intermediates) = _get_prediction(
+            noised_latents,
+            noised_proprio,
+            signal_levels,
+            step_sizes_log2,
+            proprio_signal_levels = proprio_signal_levels,
+            return_intermediates = True
+        )
 
         if return_pred_only:
             if not return_intermediates:
@@ -8682,88 +9031,85 @@ class DynamicsWorldModel(Module):
 
         wrapped_get_prediction = maybe_pack_unpack(_get_prediction)
 
-        # determine the targets for the standard and shortcut losses
+        # flow loss (x-space predicts data, v-space predicts velocity data - noise)
 
         is_x_space = self.pred_orig_latent
-        is_v_space_pred = not self.pred_orig_latent
+        pred_target = data if is_x_space else (data - noise)
+        flow_losses = F.mse_loss(packed_pred, pred_target, reduction = 'none')
 
-        # flow loss prep
+        def pack_times_like_noised(sig_levels, prop_sig_levels = None):
+            if not self.has_proprio:
+                return self.get_times_from_signal_level(sig_levels, noised)
 
-        if is_v_space_pred:
-            pred_target = data - noise
-            pred_flow = packed_pred
-        else:
-            pred_target = data
-            pred_flow = packed_pred
-
-        # flow loss
-
-        flow_losses = F.mse_loss(pred_flow, pred_target, reduction = 'none')
+            latent_t = self.get_times_from_signal_level(sig_levels, latents).expand_as(latents)
+            prop_sig = default(prop_sig_levels, frame_signal_levels(sig_levels))
+            prop_t = self.get_times_from_signal_level(prop_sig, proprio).expand_as(proprio)
+            packed_t, _ = pack((latent_t, prop_t), 'b t *')
+            return packed_t
 
         # shortcut loss
 
-        should_compute_shortcut = not is_inference and shortcut_train
+        should_compute_shortcut = (
+            default(compute_shortcut, not is_inference and shortcut_train) and
+            (step_sizes_log2 > 0).all().item()
+        )
+
+        needs_packed_times = exists(self.loss_weight_fn) or (should_compute_shortcut and is_x_space)
+        packed_times = pack_times_like_noised(signal_levels, proprio_signal_levels) if needs_packed_times else None
 
         if should_compute_shortcut:
             step_sizes_log2_minus_one = step_sizes_log2 - 1 # which equals d / 2
             half_step_size = 2 ** step_sizes_log2_minus_one
 
-            first_step_pred = wrapped_get_prediction(noised, signal_levels, step_sizes_log2_minus_one)
+            def to_flow(pred, x, t):
+                return (pred - x) / (1. - t) if is_x_space else pred
+
+            def advance_levels(levels):
+                step = align_dims_left((half_step_size, levels))[0]
+                return (levels + step).clamp(max = self.max_steps - 1)
 
             # first derive b'
 
-            if is_v_space_pred:
-                first_step_pred_flow = first_step_pred
-            else:
-                first_times = self.get_times_from_signal_level(signal_levels, noised)
+            first_step_pred = wrapped_get_prediction(
+                noised,
+                signal_levels,
+                step_sizes_log2_minus_one,
+                proprio_signal_levels = proprio_signal_levels
+            )
 
-                first_step_pred_flow = (first_step_pred - noised) / (1. - first_times)
+            first_step_pred_flow = to_flow(first_step_pred, noised, packed_times)
 
-            # take a half step
+            # take a half step and get second prediction for b''
 
             half_step_size_align_left, _ = align_dims_left((half_step_size, noised))
-
             denoised = noised + first_step_pred_flow * (half_step_size_align_left / self.max_steps)
 
-            # get second prediction for b''
+            next_signal_levels = advance_levels(signal_levels)
+            next_proprio_signal_levels = maybe(advance_levels)(proprio_signal_levels) if self.has_proprio else None
 
-            signal_levels_plus_half_step = (signal_levels + half_step_size[:, None]).clamp(max = self.max_steps - 1)
-            second_step_pred = wrapped_get_prediction(denoised, signal_levels_plus_half_step, step_sizes_log2_minus_one)
+            second_times = pack_times_like_noised(next_signal_levels, next_proprio_signal_levels) if is_x_space else None
 
-            if is_v_space_pred:
-                second_step_pred_flow = second_step_pred
-            else:
-                second_times = self.get_times_from_signal_level(signal_levels_plus_half_step, denoised)
-                second_step_pred_flow = (second_step_pred - denoised) / (1. - second_times)
+            second_step_pred = wrapped_get_prediction(
+                denoised,
+                next_signal_levels,
+                step_sizes_log2_minus_one,
+                proprio_signal_levels = next_proprio_signal_levels
+            )
+
+            second_step_pred_flow = to_flow(second_step_pred, denoised, second_times)
 
             # pred target is sg(b' + b'') / 2
 
             shortcut_pred_target = (first_step_pred_flow + second_step_pred_flow).detach() / 2
-            shortcut_pred = packed_pred
+            shortcut_pred = to_flow(packed_pred, noised, packed_times)
+            shortcut_loss_weight = (1. - packed_times) ** 2 if is_x_space else 1.
 
-            # shortcut loss
-
-            shortcut_loss_weight = 1.
-
-            if is_x_space:
-                shortcut_pred = (shortcut_pred - noised) / (1. - first_times)
-                shortcut_loss_weight = (1. - first_times) ** 2
-
-            if is_tensor(shortcut_loss_weight):
-                shortcut_loss_weight, _ = align_dims_left((shortcut_loss_weight, shortcut_pred_target))
-
-            shortcut_flow_losses = F.mse_loss(shortcut_pred, shortcut_pred_target, reduction = 'none')
-            shortcut_flow_losses = shortcut_flow_losses * shortcut_loss_weight
-        else:
-            shortcut_flow_losses = zeros_like(flow_losses)
+            shortcut_flow_losses = F.mse_loss(shortcut_pred, shortcut_pred_target, reduction = 'none') * shortcut_loss_weight
 
         # loss weighting with their ramp function
 
         if exists(self.loss_weight_fn):
-            loss_weight = self.loss_weight_fn(times)
-            loss_weight, _ = align_dims_left((loss_weight, flow_losses))
-
-            flow_losses = flow_losses * loss_weight
+            flow_losses = flow_losses * self.loss_weight_fn(packed_times)
 
         # handle variable lengths if needed
 
@@ -9082,8 +9428,8 @@ class DynamicsWorldModel(Module):
             source_hiddens = layer_hiddens[source_layer]
             target_hiddens = layer_hiddens[target_layer]
 
-            _, space_source_hiddens, *_ = unpack(source_hiddens, packed_tokens_shape, 'b t * d')
-            _, space_target_hiddens, *_ = unpack(target_hiddens, packed_tokens_shape, 'b t * d')
+            _, space_source_hiddens, *_ = unpack(source_hiddens, intermediates.packed_tokens_shape, 'b t * d')
+            _, space_target_hiddens, *_ = unpack(target_hiddens, intermediates.packed_tokens_shape, 'b t * d')
 
             cond_action = None
 
@@ -9176,43 +9522,35 @@ class DynamicsWorldModel(Module):
         assert has_raw_modalities ^ exists(latents), 'either raw modalities (video, audio, state) or latents must be provided, but not both'
 
         if not self.video_has_multi_view:
-            if exists(video):
-                video = rearrange(video, 'b ... -> b 1 ...')
-            if exists(audio):
-                audio = rearrange(audio, 'b ... -> b 1 ...')
-            if exists(state):
-                state = rearrange(state, 'b ... -> b 1 ...')
+            video, audio, state = (maybe(rearrange)(t, 'b ... -> b 1 ...') for t in (video, audio, state))
+
             if exists(latents) and not latent_has_view_dim and not is_shape(latents, 'b t v n d'):
                 latents = rearrange(latents, 'b t ... -> b t 1 ...')
 
         if has_raw_modalities:
-            all_latents = tuple()
+            all_latents = []
+
+            def unpack_to_btvnd(t, unpack_fn):
+                return rearrange(unpack_fn(t, '* t n d'), 'b v t n d -> b t v n d')
 
             if exists(video):
                 assert_shape(video, 'b v c t h w')
-
-                video_packed, unpack_views = pack_one(video, '* c t vh vw')
                 assert exists(self.video_tokenizer) or self.has_aux_image_encoder, 'video_tokenizer or aux_image_encoder must be passed in if training from raw video on dynamics model'
 
+                video_packed, unpack_views = pack_one(video, '* c t vh vw')
+
                 if exists(self.video_tokenizer):
-                    video_latents = self.video_tokenizer.tokenize(video_packed)
-                    video_latents = rearrange(unpack_views(video_latents, '* t n d'), 'b v t n d -> b t v n d')
-                    all_latents = (*all_latents, video_latents)
+                    all_latents.append(unpack_to_btvnd(self.video_tokenizer.tokenize(video_packed), unpack_views))
 
                 if self.has_aux_image_encoder:
-                    aux_image_tokens = self.encode_aux_image_tokens(video_packed)
-                    aux_image_tokens = rearrange(unpack_views(aux_image_tokens, '* t n d'), 'b v t n d -> b t v n d')
-                    all_latents = (*all_latents, aux_image_tokens)
+                    all_latents.append(unpack_to_btvnd(self.encode_aux_image_tokens(video_packed), unpack_views))
 
             if exists(audio):
                 assert_shape(audio, 'b v c t samples')
-
-                audio_packed, unpack_views = pack_one(audio, '* c t samples')
                 assert exists(self.audio_tokenizer), 'audio_tokenizer must be passed in if training from raw audio on dynamics model'
 
-                audio_latents = self.audio_tokenizer.tokenize(audio_packed)
-                audio_latents = rearrange(unpack_views(audio_latents, '* t n d'), 'b v t n d -> b t v n d')
-                all_latents = (*all_latents, audio_latents)
+                audio_packed, unpack_views = pack_one(audio, '* c t samples')
+                all_latents.append(unpack_to_btvnd(self.audio_tokenizer.tokenize(audio_packed), unpack_views))
 
             if exists(state):
                 assert_shape(state, 'b v t d')
@@ -9220,8 +9558,7 @@ class DynamicsWorldModel(Module):
 
                 state_packed, unpack_views = pack_one(state, '* t d')
                 state_latents = self.state_tokenizer.tokenize(state_packed) if exists(self.state_tokenizer) else self.state_to_latents(state_packed)
-                state_latents = rearrange(unpack_views(state_latents, '* t n d'), 'b v t n d -> b t v n d')
-                all_latents = (*all_latents, state_latents)
+                all_latents.append(unpack_to_btvnd(state_latents, unpack_views))
 
             latents = safe_cat(all_latents, dim = -2)
 
