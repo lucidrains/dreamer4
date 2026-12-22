@@ -5737,7 +5737,7 @@ class DynamicsWorldModel(Module):
         ff_kwargs: dict = dict(),
         use_time_rnn = False,
         loss_weight_fn: Callable = ramp_weight,
-        prob_shortcut_train = None,                  # probability of shortcut training, defaults to 1 - 1 / num_step_sizes
+        prob_shortcut_train = None,                  # probability of shortcut training, defaults to 0.25
         add_reward_embed_to_agent_token = False,
         add_reward_embed_dropout = 0.1,
         add_state_pred_head = False,
@@ -5972,7 +5972,7 @@ class DynamicsWorldModel(Module):
         if self.has_proprio:
             self.to_proprio_signal_embed = LinearNoBias(dim_half, dim)
 
-        self.prob_shortcut_train = default(prob_shortcut_train, 1. - self.num_step_sizes_log2 ** -1.)
+        self.prob_shortcut_train = default(prob_shortcut_train, 0.25)
 
         # loss related
 
@@ -8998,7 +8998,7 @@ class DynamicsWorldModel(Module):
         # pack the predictions to calculate flow for different modalities all at once
 
         if self.has_proprio:
-            packed_pred, for_flow_loss_packed_shape = pack((pred.flow, pred.proprioception), 'b t *')
+            packed_pred, packed_shape = pack((pred.flow, pred.proprioception), 'b t *')
 
             noised, _ = pack((noised_latents, noised_proprio), 'b t *')
             data, _ = pack((latents, proprio), 'b t *')
@@ -9008,61 +9008,47 @@ class DynamicsWorldModel(Module):
             noised = noised_latents
             data = latents
 
-        # wrapper function for maybe unpacking and packing modalities for doing flow math in unison
-
-        def maybe_pack_unpack(fn):
-            @wraps(fn)
-            @torch.no_grad()
-            def inner(noised, *args, **kwargs):
-
-                noised_proprio = None
-
-                if self.has_proprio:
-                    noised, noised_proprio = unpack(noised, for_flow_loss_packed_shape, 'b t *')
-
-                pred = fn(noised, noised_proprio, *args, **kwargs)
-
-                if self.has_proprio:
-                    packed_flow, _ = pack((pred.flow, pred.proprioception), 'b t *')
-                    return packed_flow
-
-                return pred.flow
-            return inner
-
-        wrapped_get_prediction = maybe_pack_unpack(_get_prediction)
-
-        # flow loss (x-space predicts data, v-space predicts velocity data - noise)
-
-        is_x_space = self.pred_orig_latent
-        pred_target = data if is_x_space else (data - noise)
-        flow_losses = F.mse_loss(packed_pred, pred_target, reduction = 'none')
-
-        def pack_times_like_noised(sig_levels, prop_sig_levels = None):
+        def pack_times(sig_levels, prop_sig_levels = None):
             if not self.has_proprio:
                 return self.get_times_from_signal_level(sig_levels, noised)
 
             latent_t = self.get_times_from_signal_level(sig_levels, latents).expand_as(latents)
             prop_sig = default(prop_sig_levels, frame_signal_levels(sig_levels))
             prop_t = self.get_times_from_signal_level(prop_sig, proprio).expand_as(proprio)
-            packed_t, _ = pack((latent_t, prop_t), 'b t *')
-            return packed_t
+            return pack((latent_t, prop_t), 'b t *')[0]
 
-        # shortcut loss
+        # flow loss (x-space predicts data, v-space predicts velocity data - noise) or shortcut loss - eq (7)
+
+        is_x_space = self.pred_orig_latent
 
         should_compute_shortcut = (
             default(compute_shortcut, not is_inference and shortcut_train) and
             (step_sizes_log2 > 0).all().item()
         )
 
-        needs_packed_times = exists(self.loss_weight_fn) or (should_compute_shortcut and is_x_space)
-        packed_times = pack_times_like_noised(signal_levels, proprio_signal_levels) if needs_packed_times else None
-
         if should_compute_shortcut:
             step_sizes_log2_minus_one = step_sizes_log2 - 1 # which equals d / 2
             half_step_size = 2 ** step_sizes_log2_minus_one
 
-            def to_flow(pred, x, t):
-                return (pred - x) / (1. - t) if is_x_space else pred
+            @torch.no_grad()
+            def predict_flow(x, sig_levels, prop_sig_levels = None):
+                x_latents, x_proprio = unpack(x, packed_shape, 'b t *') if self.has_proprio else (x, None)
+
+                out = _get_prediction(
+                    x_latents,
+                    x_proprio,
+                    sig_levels,
+                    step_sizes_log2_minus_one,
+                    proprio_signal_levels = prop_sig_levels
+                )
+
+                pred_out = pack((out.flow, out.proprioception), 'b t *')[0] if self.has_proprio else out.flow
+
+                if not is_x_space:
+                    return pred_out
+
+                t = pack_times(sig_levels, prop_sig_levels)
+                return (pred_out - x) / (1. - t)
 
             def advance_levels(levels):
                 step = align_dims_left((half_step_size, levels))[0]
@@ -9070,63 +9056,50 @@ class DynamicsWorldModel(Module):
 
             # first derive b'
 
-            first_step_pred = wrapped_get_prediction(
-                noised,
-                signal_levels,
-                step_sizes_log2_minus_one,
-                proprio_signal_levels = proprio_signal_levels
-            )
-
-            first_step_pred_flow = to_flow(first_step_pred, noised, packed_times)
+            first_flow = predict_flow(noised, signal_levels, proprio_signal_levels)
 
             # take a half step and get second prediction for b''
 
-            half_step_size_align_left, _ = align_dims_left((half_step_size, noised))
-            denoised = noised + first_step_pred_flow * (half_step_size_align_left / self.max_steps)
+            half_step_dt = align_dims_left((half_step_size, noised))[0] / self.max_steps
+            denoised = noised + first_flow * half_step_dt
 
             next_signal_levels = advance_levels(signal_levels)
             next_proprio_signal_levels = maybe(advance_levels)(proprio_signal_levels) if self.has_proprio else None
 
-            second_times = pack_times_like_noised(next_signal_levels, next_proprio_signal_levels) if is_x_space else None
-
-            second_step_pred = wrapped_get_prediction(
-                denoised,
-                next_signal_levels,
-                step_sizes_log2_minus_one,
-                proprio_signal_levels = next_proprio_signal_levels
-            )
-
-            second_step_pred_flow = to_flow(second_step_pred, denoised, second_times)
+            second_flow = predict_flow(denoised, next_signal_levels, next_proprio_signal_levels)
 
             # pred target is sg(b' + b'') / 2
 
-            shortcut_pred_target = (first_step_pred_flow + second_step_pred_flow).detach() / 2
-            shortcut_pred = to_flow(packed_pred, noised, packed_times)
-            shortcut_loss_weight = (1. - packed_times) ** 2 if is_x_space else 1.
+            target_flow = (first_flow + second_flow).detach() / 2
 
-            shortcut_flow_losses = F.mse_loss(shortcut_pred, shortcut_pred_target, reduction = 'none') * shortcut_loss_weight
+            if is_x_space:
+                t = pack_times(signal_levels, proprio_signal_levels)
+                pred_target = noised + (1. - t) * target_flow
+            else:
+                pred_target = target_flow
 
-        # loss weighting with their ramp function
+            loss_weight = None
+        else:
+            pred_target = data if is_x_space else (data - noise)
 
-        if exists(self.loss_weight_fn):
-            flow_losses = flow_losses * self.loss_weight_fn(packed_times)
+            # loss weighting with their ramp function
+
+            loss_weight = self.loss_weight_fn(pack_times(signal_levels, proprio_signal_levels)) if exists(self.loss_weight_fn) else None
 
         # handle variable lengths if needed
 
         is_var_len = exists(lens)
-        loss_mask = loss_mask_without_last = None
+        loss_mask = lens_to_mask(lens, time) if is_var_len else None
+        loss_mask_without_last = loss_mask[:, :-1] if is_var_len else None
 
-        if is_var_len:
+        dynamics_losses = F.mse_loss(packed_pred, pred_target, reduction = 'none')
 
-            loss_mask = lens_to_mask(lens, time)
-            loss_mask_without_last = loss_mask[:, :-1]
+        if exists(loss_weight):
+            dynamics_losses = dynamics_losses * loss_weight
 
-            flow_loss = flow_losses[loss_mask].mean()
-            shortcut_flow_loss = shortcut_flow_losses[loss_mask].mean() if should_compute_shortcut else self.zero
+        dynamics_loss = masked_mean(dynamics_losses, loss_mask)
 
-        else:
-            flow_loss = flow_losses.mean()
-            shortcut_flow_loss = shortcut_flow_losses.mean() if should_compute_shortcut else self.zero
+        flow_loss, shortcut_flow_loss = (self.zero, dynamics_loss) if should_compute_shortcut else (dynamics_loss, self.zero)
 
         # now take care of the agent token losses
 
@@ -9393,11 +9366,10 @@ class DynamicsWorldModel(Module):
 
         # handle loss normalization
 
-        if exists(self.flow_loss_normalizer):
-            flow_loss = self.flow_loss_normalizer(flow_loss, update_ema = update_loss_ema)
-
-        if exists(self.shortcut_flow_loss_normalizer):
-            shortcut_flow_loss = self.shortcut_flow_loss_normalizer(shortcut_flow_loss, update_ema = update_loss_ema)
+        if should_compute_shortcut:
+            shortcut_flow_loss = maybe(self.shortcut_flow_loss_normalizer)(shortcut_flow_loss, update_ema = update_loss_ema)
+        else:
+            flow_loss = maybe(self.flow_loss_normalizer)(flow_loss, update_ema = update_loss_ema)
 
         if exists(rewards):
             agent_embed_reward_loss = maybe(self.agent_embed_reward_loss_normalizer)(agent_embed_reward_loss, update_ema = update_loss_ema)

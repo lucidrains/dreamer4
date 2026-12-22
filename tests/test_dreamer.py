@@ -3414,7 +3414,8 @@ def test_self_flow_variants(pred_orig_latent, prob_shortcut_train, dim_proprio, 
         attn_heads = 2,
         attn_dim_head = 8,
         pred_orig_latent = pred_orig_latent,
-        prob_shortcut_train = prob_shortcut_train
+        prob_shortcut_train = prob_shortcut_train,
+        use_loss_normalization = True
     )
 
     self_flow = SelfFlow(model, mask_ratio = 0.25, repr_loss_weight = 0.8)
@@ -3423,9 +3424,25 @@ def test_self_flow_variants(pred_orig_latent, prob_shortcut_train, dim_proprio, 
     if exists(dim_proprio):
         kwargs['proprio'] = torch.randn(2, 3, dim_proprio)
 
+    # eq (7) - flow loss only at d_min, shortcut loss only for d > d_min, inactive normalizer EMA untouched
+
+    flow_ema = model.flow_loss_normalizer.exp_avg_sq.clone()
+    shortcut_ema = model.shortcut_flow_loss_normalizer.exp_avg_sq.clone()
+
+    _, losses = model(**kwargs, return_all_losses = True)
+    is_shortcut = prob_shortcut_train == 1.
+
+    assert (losses.flow.item() == 0.) == is_shortcut
+    assert (losses.shortcut.item() > 0.) == is_shortcut
+    assert torch.equal(model.flow_loss_normalizer.exp_avg_sq, flow_ema) == is_shortcut
+    assert torch.equal(model.shortcut_flow_loss_normalizer.exp_avg_sq, shortcut_ema) != is_shortcut
+
     loss, breakdown = self_flow(**kwargs, return_loss_breakdown = True)
     assert torch.isfinite(loss) and torch.isfinite(breakdown.repr_loss)
     loss.backward()
+
+    if is_shortcut:
+        assert model.step_size_embed.weight.grad[1:].abs().sum() > 0.
 
     # baseline mode (mask_ratio = 0, repr_loss_weight = 0) yields exact zero repr_loss
 
