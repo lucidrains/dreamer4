@@ -1593,7 +1593,14 @@ class ActionEmbedder(Module):
                 sampled_continuous = self.continuous_readout.continuous_dist(continuous_mean_log_var, temperature = continuous_temperature)
 
                 if self.continuous_need_norm:
-                    mean, std = selector.continuous_mean_std.data.unbind(dim = -1)
+                    mean_std = selector.continuous_mean_std.data
+
+                    continuous_action_types = self.cast_action_types(kwargs.get('continuous_action_types'))
+
+                    if exists(continuous_action_types):
+                        mean_std = mean_std[continuous_action_types]
+
+                    mean, std = mean_std.unbind(dim = -1)
                     sampled_continuous = sampled_continuous * std + mean
             else:
                 sampled_continuous = self.continuous_readout.sample_continuous(
@@ -1767,7 +1774,7 @@ class ActionEmbedder(Module):
             # maybe normalization
 
             if self.continuous_need_norm:
-                norm_mean, norm_std = self.continuous_norm_stats.unbind(dim = -1)
+                norm_mean, norm_std = self.continuous_norm_stats[continuous_action_types].unbind(dim = -1)
                 continuous_actions = (continuous_actions - norm_mean) / norm_std.clamp(min = 1e-6)
 
             # continuous embed is just the selected continuous action type with the scale

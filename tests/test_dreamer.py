@@ -525,6 +525,41 @@ def test_action_embedder():
     assert sampled_discrete is None
     assert sampled_continuous.shape == (2, 3, 2)
 
+def test_action_embedder_continuous_action_types_with_norm_stats():
+    from dreamer4.dreamer4 import ActionEmbedder
+
+    embedder = ActionEmbedder(
+        512,
+        num_continuous_actions = 2,
+        continuous_norm_stats = ((0., 2.), (1., 1.)),
+        can_unembed = True
+    )
+
+    continuous_actions = torch.randn(2, 3, 2)
+
+    _, all_embeds = embedder(continuous_actions = continuous_actions, return_sum_pooled_embeds = False)
+
+    # picking out only the second continuous action should use its own norm stats
+
+    _, second_embeds = embedder(continuous_actions = continuous_actions[..., 1:], continuous_action_types = 1, return_sum_pooled_embeds = False)
+
+    assert second_embeds.shape == (2, 3, 1, 512)
+    assert torch.allclose(second_embeds, all_embeds[..., 1:, :], atol = 1e-6)
+
+    # same when passed in a different order
+
+    _, reordered_embeds = embedder(continuous_actions = continuous_actions.flip(dims = (-1,)), continuous_action_types = (1, 0), return_sum_pooled_embeds = False)
+
+    assert torch.allclose(reordered_embeds.flip(dims = (-2,)), all_embeds, atol = 1e-6)
+
+    # sampling a subset
+
+    action_embed = torch.randn(2, 3, 512)
+
+    _, sampled_continuous = embedder.sample(action_embed, continuous_action_types = 1)
+
+    assert sampled_continuous.shape == (2, 3, 1)
+
 def test_mtp():
     from dreamer4.dreamer4 import create_multi_token_prediction_targets
 
